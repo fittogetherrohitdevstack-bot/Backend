@@ -23,6 +23,7 @@ router.get("/templates", workoutController.getTemplates);
 router.post("/templates/apply", workoutController.applyTemplate);
 router.get("/dashboard", workoutController.getWorkoutDashboard);
 router.get("/today", workoutController.getTodayWorkout);
+router.get("/previous-day-exercises", workoutController.getPreviousDayExercises);
 
 // ==========================================
 // Live Sessions & History

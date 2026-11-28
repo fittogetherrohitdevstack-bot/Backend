@@ -82,6 +82,16 @@ const workoutSessionSchema = new mongoose.Schema(
       type: String, // YYYY-MM-DD
       required: true,
     },
+    dayOfWeek: {
+      type: Number,
+      min: 0,
+      max: 6,
+      default: null,
+    },
+    planDayName: {
+      type: String,
+      default: "",
+    },
     workoutName: {
       type: String,
       default: "Workout Session",
@@ -150,6 +160,8 @@ const workoutSessionSchema = new mongoose.Schema(
 );
 
 workoutSessionSchema.index({ userId: 1, date: 1 });
+workoutSessionSchema.index({ userId: 1, workoutPlanId: 1, dayOfWeek: 1, status: 1, date: -1 });
+workoutSessionSchema.index({ userId: 1, status: 1, workoutName: 1, date: -1 });
 
 const WorkoutSession = mongoose.model("WorkoutSession", workoutSessionSchema);
 

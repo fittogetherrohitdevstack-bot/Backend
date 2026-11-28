@@ -952,6 +952,55 @@ const getWorkoutDashboard = asyncHandler(async (req, res) => {
     scheduledDay = activePlan.schedule.find((s) => s.dayOfWeek === dayOfWeek) || null;
   }
 
+  // Check for previous completed session for today's scheduled workout day
+  let previousDayWorkout = null;
+  if (scheduledDay && !scheduledDay.isRestDay) {
+    const prevMatchConditions = [];
+    if (activePlan?._id) {
+      prevMatchConditions.push({ workoutPlanId: activePlan._id, dayOfWeek });
+      if (scheduledDay.workoutName) {
+        prevMatchConditions.push({
+          workoutPlanId: activePlan._id,
+          workoutName: new RegExp(`^${scheduledDay.workoutName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i"),
+        });
+      }
+      if (scheduledDay.dayName) {
+        prevMatchConditions.push({
+          workoutPlanId: activePlan._id,
+          planDayName: new RegExp(`^${scheduledDay.dayName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i"),
+        });
+      }
+    }
+    if (scheduledDay.workoutName) {
+      prevMatchConditions.push({
+        workoutName: new RegExp(`^${scheduledDay.workoutName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i"),
+      });
+    }
+
+    if (prevMatchConditions.length > 0) {
+      const prevCompleted = await WorkoutSession.findOne({
+        userId: req.user._id,
+        status: "completed",
+        "exercises.0": { $exists: true },
+        date: { $ne: todayStr },
+        $or: prevMatchConditions,
+      })
+        .sort({ date: -1, endTime: -1, createdAt: -1 })
+        .lean();
+
+      if (prevCompleted) {
+        previousDayWorkout = {
+          sessionId: prevCompleted._id,
+          date: prevCompleted.date,
+          workoutName: prevCompleted.workoutName,
+          totalVolumeKg: prevCompleted.totalVolumeKg || 0,
+          exercisesCount: (prevCompleted.exercises || []).length,
+          exerciseNames: (prevCompleted.exercises || []).map((e) => e.name),
+        };
+      }
+    }
+  }
+
   // Weekly calendar strip calculation (Monday to Sunday)
   const { weekStart } = getISOWeekDetails(todayStr);
   const weekDates = getWeekDates(weekStart);
@@ -1050,6 +1099,7 @@ const getWorkoutDashboard = asyncHandler(async (req, res) => {
     },
     lastCompletedSession,
     recentWorkouts,
+    previousDayWorkout,
   });
 });
 
@@ -1157,6 +1207,212 @@ const hydrateSessionExercisesMedia = async (session) => {
   return session;
 };
 
+// @desc Get exercises from the most recent completed workout session for a recurring plan day/slot
+// @route GET /api/workouts/previous-day-exercises
+const getPreviousDayExercises = asyncHandler(async (req, res) => {
+  const { planId, dayOfWeek, workoutName, dayName, excludeSessionId } = req.query;
+
+  const parsedDayOfWeek =
+    dayOfWeek !== undefined && dayOfWeek !== null && dayOfWeek !== ""
+      ? Number(dayOfWeek)
+      : null;
+
+  // Base filter: user's completed sessions only with at least 1 exercise
+  const baseFilter = {
+    userId: req.user._id,
+    status: "completed",
+    "exercises.0": { $exists: true },
+  };
+
+  if (excludeSessionId && mongoose.Types.ObjectId.isValid(excludeSessionId)) {
+    baseFilter._id = { $ne: new mongoose.Types.ObjectId(excludeSessionId) };
+  }
+
+  let previousSession = null;
+
+  // Strategy 1: Match by specific workoutPlanId and dayOfWeek / planDayName / workoutName
+  if (planId && mongoose.Types.ObjectId.isValid(planId)) {
+    const planConditions = [];
+
+    if (parsedDayOfWeek !== null) {
+      planConditions.push({ dayOfWeek: parsedDayOfWeek });
+    }
+    if (dayName && dayName.trim()) {
+      const escapedDayName = dayName.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      planConditions.push({ planDayName: new RegExp(`^${escapedDayName}$`, "i") });
+    }
+    if (workoutName && workoutName.trim()) {
+      const escapedWorkoutName = workoutName.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      planConditions.push({ workoutName: new RegExp(`^${escapedWorkoutName}$`, "i") });
+    }
+
+    if (planConditions.length > 0) {
+      previousSession = await WorkoutSession.findOne({
+        ...baseFilter,
+        workoutPlanId: new mongoose.Types.ObjectId(planId),
+        $or: planConditions,
+      })
+        .sort({ date: -1, endTime: -1, createdAt: -1 })
+        .lean();
+    }
+  }
+
+  // Strategy 2: If no session found with planId, search by workoutName or planDayName for this user
+  if (!previousSession && (workoutName || dayName)) {
+    const nameConditions = [];
+    if (workoutName && workoutName.trim()) {
+      const escapedWorkoutName = workoutName.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      nameConditions.push({ workoutName: new RegExp(`^${escapedWorkoutName}$`, "i") });
+    }
+    if (dayName && dayName.trim()) {
+      const escapedDayName = dayName.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      nameConditions.push({ planDayName: new RegExp(`^${escapedDayName}$`, "i") });
+    }
+
+    if (nameConditions.length > 0) {
+      previousSession = await WorkoutSession.findOne({
+        ...baseFilter,
+        $or: nameConditions,
+      })
+        .sort({ date: -1, endTime: -1, createdAt: -1 })
+        .lean();
+    }
+  }
+
+  // Strategy 3: If still not found and parsedDayOfWeek is valid, find completed workout by dayOfWeek
+  if (!previousSession && parsedDayOfWeek !== null) {
+    previousSession = await WorkoutSession.findOne({
+      ...baseFilter,
+      dayOfWeek: parsedDayOfWeek,
+    })
+      .sort({ date: -1, endTime: -1, createdAt: -1 })
+      .lean();
+  }
+
+  if (!previousSession) {
+    return sendSuccess(res, {
+      hasPreviousWorkout: false,
+      message: "No previous completed workout found for this day.",
+      previousSession: null,
+      exercises: [],
+    });
+  }
+
+  // Format and hydrate previous exercises
+  const rawExercises = previousSession.exercises || [];
+  const formattedExercises = [];
+
+  for (const ex of rawExercises) {
+    const completedSets = (ex.sets || []).filter((s) => s.completed !== false);
+    const validSets = completedSets.length > 0 ? completedSets : ex.sets || [];
+
+    const bestWeight = Math.max(0, ...validSets.map((s) => s.weight || 0));
+    const sampleReps = validSets[0]?.reps || 10;
+    const totalVolumeKg = validSets.reduce(
+      (sum, s) => sum + (s.weight || 0) * (s.reps || 0),
+      0
+    );
+
+    // Hydrate rich media from Exercise collection if missing
+    let videoUrl = ex.videoUrl || "";
+    let videoUrlFemale = ex.videoUrlFemale || "";
+    let gifUrl = ex.gifUrl || "";
+    let thumbnailUrl = ex.thumbnailUrl || "";
+    let instructions = ex.instructions || [];
+    let equipment = ex.equipment || "";
+    let category = ex.category || "";
+    let difficulty = ex.difficulty || "";
+
+    if (!videoUrl && !gifUrl) {
+      const { exerciseDoc } = await resolveExerciseAndAliases(ex.exerciseId || ex.name);
+      if (exerciseDoc) {
+        videoUrl = exerciseDoc.videoUrl || "";
+        videoUrlFemale = exerciseDoc.videoUrlFemale || "";
+        gifUrl = exerciseDoc.gifUrl || "";
+        thumbnailUrl = exerciseDoc.thumbnailUrl || "";
+        instructions = exerciseDoc.instructions || [];
+        equipment = exerciseDoc.equipment || "";
+        category = exerciseDoc.category || "";
+        difficulty = exerciseDoc.difficulty || "";
+      }
+    }
+
+    // Prepare starting sets for current workout (Option A / Option B)
+    const startingSets = (validSets.length > 0
+      ? validSets
+      : [{ weight: 0, reps: 10 }]
+    ).map((s, idx) => ({
+      setNumber: idx + 1,
+      weight: Number(s.weight) || 0,
+      reps: Number(s.reps) || 10,
+      completed: false,
+      previousWeight: Number(s.weight) || 0,
+      previousReps: Number(s.reps) || 10,
+      isPR: false,
+      notes: "",
+    }));
+
+    // Formatted last performed text, e.g. "40 kg, 3 × 12"
+    let lastPerformedText = "";
+    if (bestWeight > 0) {
+      lastPerformedText = `${bestWeight} kg, ${startingSets.length} × ${sampleReps}`;
+    } else {
+      lastPerformedText = `${startingSets.length} × ${sampleReps} reps`;
+    }
+
+    formattedExercises.push({
+      exerciseId: ex.exerciseId || null,
+      name: ex.name,
+      primaryMuscle: ex.primaryMuscle || "",
+      videoUrl,
+      videoUrlFemale,
+      gifUrl,
+      thumbnailUrl,
+      instructions,
+      equipment,
+      category,
+      difficulty,
+      mediaType: videoUrl ? "video" : gifUrl ? "gif" : "text_only",
+      notes: ex.notes || "",
+      bestWeight,
+      sampleReps,
+      totalSets: startingSets.length,
+      totalVolumeKg: Math.round(totalVolumeKg),
+      lastPerformedText,
+      sets: startingSets,
+      previousPerformance: {
+        lastDate: previousSession.date,
+        workoutName: previousSession.workoutName || "Workout",
+        sessionId: previousSession._id,
+        sets: validSets.map((s) => ({
+          setNumber: s.setNumber,
+          weight: s.weight || 0,
+          reps: s.reps || 0,
+        })),
+        bestWeight,
+        bestReps: Math.max(0, ...validSets.map((s) => s.reps || 0)),
+        totalVolumeKg: Math.round(totalVolumeKg),
+      },
+    });
+  }
+
+  return sendSuccess(res, {
+    hasPreviousWorkout: true,
+    previousSession: {
+      _id: previousSession._id,
+      date: previousSession.date,
+      workoutName: previousSession.workoutName,
+      planDayName: previousSession.planDayName || "",
+      dayOfWeek: previousSession.dayOfWeek ?? getDayOfWeek(previousSession.date),
+      durationMinutes: previousSession.durationMinutes || 0,
+      totalVolumeKg: previousSession.totalVolumeKg || 0,
+      totalReps: previousSession.totalReps || 0,
+      exercisesCount: formattedExercises.length,
+      exercises: formattedExercises,
+    },
+  });
+});
+
 // @desc Get active in-progress workout session
 // @route GET /api/workouts/sessions/active
 const getActiveSession = asyncHandler(async (req, res) => {
@@ -1176,7 +1432,14 @@ const getActiveSession = asyncHandler(async (req, res) => {
 // @route POST /api/workouts/sessions/start
 const startWorkoutSession = asyncHandler(async (req, res) => {
   const todayStr = getLocalDateString(new Date(), req.user.timezone);
-  const { workoutPlanId, workoutName, targetMuscles, exercises } = req.body;
+  const {
+    workoutPlanId,
+    workoutName,
+    targetMuscles,
+    exercises,
+    dayOfWeek,
+    planDayName,
+  } = req.body;
 
   // 1. Check if user already has an in-progress session to prevent duplicates
   const existingActive = await WorkoutSession.findOne({
@@ -1197,20 +1460,34 @@ const startWorkoutSession = asyncHandler(async (req, res) => {
   let initialExercises = [];
   if (Array.isArray(exercises) && exercises.length > 0) {
     initialExercises = exercises.map((ex) => {
-      const sets = [];
-      const targetSets = ex.targetSets || 3;
-      const targetReps = ex.targetReps || 10;
-      for (let i = 1; i <= targetSets; i++) {
-        sets.push({
-          setNumber: i,
-          reps: targetReps,
-          weight: 0,
+      let sets = [];
+      if (Array.isArray(ex.sets) && ex.sets.length > 0) {
+        sets = ex.sets.map((s, idx) => ({
+          setNumber: s.setNumber || idx + 1,
+          reps: Number(s.reps) || ex.targetReps || 10,
+          weight: Number(s.weight) || 0,
           completed: false,
-          previousWeight: 0,
-          previousReps: 0,
-          rpe: 8,
-          notes: "",
-        });
+          previousWeight: Number(s.previousWeight) || Number(s.weight) || 0,
+          previousReps: Number(s.previousReps) || Number(s.reps) || 0,
+          rpe: s.rpe || 8,
+          notes: s.notes || "",
+        }));
+      } else {
+        const targetSets = ex.targetSets || 3;
+        const targetReps = ex.targetReps || 10;
+        const targetWeight = Number(ex.targetWeight) || 0;
+        for (let i = 1; i <= targetSets; i++) {
+          sets.push({
+            setNumber: i,
+            reps: targetReps,
+            weight: targetWeight,
+            completed: false,
+            previousWeight: targetWeight,
+            previousReps: targetReps,
+            rpe: 8,
+            notes: "",
+          });
+        }
       }
       return {
         exerciseId: ex.exerciseId && mongoose.Types.ObjectId.isValid(ex.exerciseId) ? ex.exerciseId : null,
@@ -1331,6 +1608,8 @@ const startWorkoutSession = asyncHandler(async (req, res) => {
     userId: req.user._id,
     workoutPlanId: workoutPlanId || null,
     date: todayStr,
+    dayOfWeek: typeof dayOfWeek === "number" ? dayOfWeek : getDayOfWeek(todayStr),
+    planDayName: planDayName || "",
     workoutName: workoutName || "Live Workout",
     status: "in_progress",
     startTime: new Date(),
@@ -2290,6 +2569,7 @@ module.exports = {
   // Dashboard & Today
   getWorkoutDashboard,
   getTodayWorkout,
+  getPreviousDayExercises,
   // Live Sessions
   getActiveSession,
   startWorkoutSession,
