@@ -7,6 +7,9 @@ const protect = require("../Middleware/auth");
 
 router.use(protect);
 
+// Unified Complete Fitness History (Workouts, Diet, Weight, Measurements)
+router.get("/all-history", progressController.getAllUserHistory);
+
 // Body metrics & photos (legacy & measurements)
 router.post("/metrics", progressController.saveMetrics);
 router.post("/photo", progressController.uploadProgressPhoto);
