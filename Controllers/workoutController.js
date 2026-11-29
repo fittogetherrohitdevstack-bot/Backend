@@ -31,8 +31,9 @@ const ensureExercisesSeeded = async () => {
   try {
     if (mongoose.connection.readyState !== 1) return;
     const count = await Exercise.countDocuments();
-    if (count < 100) {
-      console.log("[WorkoutSeed] Seeding comprehensive exercise catalog (2,000+ exercises)...");
+    const hasBrokenR2 = await Exercise.exists({ videoUrl: { $regex: "r2\\.dev" } });
+    if (count < 100 || hasBrokenR2) {
+      console.log("[WorkoutSeed] Syncing clean exercise catalog with verified videos & GIFs...");
       const catalogPath = path.join(__dirname, "../seed/comprehensiveExerciseCatalog.json");
       if (fs.existsSync(catalogPath)) {
         const catalog = JSON.parse(fs.readFileSync(catalogPath, "utf8"));
@@ -46,7 +47,12 @@ const ensureExercisesSeeded = async () => {
         for (let i = 0; i < ops.length; i += 500) {
           await Exercise.bulkWrite(ops.slice(i, i + 500), { ordered: false });
         }
-        console.log("[WorkoutSeed] Exercise library seeded successfully.");
+        // Clear any lingering broken r2.dev video URLs
+        await Exercise.updateMany(
+          { videoUrl: { $regex: "r2\\.dev" } },
+          { $set: { videoUrl: null, videoUrlFemale: null, mediaType: "gif" } }
+        );
+        console.log("[WorkoutSeed] Exercise library synced successfully.");
       } else {
         await Exercise.insertMany(EXERCISE_SEED_DATA);
       }
