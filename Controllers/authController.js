@@ -329,6 +329,7 @@ const updateProfile = asyncHandler(async (req, res) => {
   const {
     name,
     timezone,
+    bio,
     age,
     gender,
     height,
@@ -336,6 +337,8 @@ const updateProfile = asyncHandler(async (req, res) => {
     targetWeight,
     fitnessGoal,
     activityLevel,
+    experienceLevel,
+    workoutPreferences,
     dietPreference,
     allergies,
     targets,
@@ -366,6 +369,7 @@ const updateProfile = asyncHandler(async (req, res) => {
     profile = new FitnessProfile({ userId: req.user._id });
   }
 
+  if (bio !== undefined) profile.bio = bio;
   if (age !== undefined) profile.age = age;
   if (gender !== undefined) profile.gender = gender;
   if (height !== undefined) profile.height = height;
@@ -373,6 +377,11 @@ const updateProfile = asyncHandler(async (req, res) => {
   if (targetWeight !== undefined) profile.targetWeight = targetWeight;
   if (fitnessGoal !== undefined) profile.fitnessGoal = fitnessGoal;
   if (activityLevel !== undefined) profile.activityLevel = activityLevel;
+  if (experienceLevel !== undefined) profile.experienceLevel = experienceLevel;
+  if (workoutPreferences && typeof workoutPreferences === "object") {
+    const existingWp = profile.workoutPreferences?.toObject ? profile.workoutPreferences.toObject() : (profile.workoutPreferences || {});
+    profile.workoutPreferences = { ...existingWp, ...workoutPreferences };
+  }
   if (dietPreference !== undefined) profile.dietPreference = dietPreference;
   if (allergies !== undefined) profile.allergies = allergies;
   if (targets) {

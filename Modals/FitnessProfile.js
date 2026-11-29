@@ -8,6 +8,11 @@ const fitnessProfileSchema = new mongoose.Schema(
       required: true,
       unique: true,
     },
+    bio: {
+      type: String,
+      maxlength: 250,
+      default: "",
+    },
     age: {
       type: Number,
       min: 10,
