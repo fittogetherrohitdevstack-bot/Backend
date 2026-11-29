@@ -97,6 +97,84 @@ test("Integration: Auth flow (register & login)", async () => {
   assert.ok(loginRes.body.data.accessToken);
 });
 
+test("Integration: Onboarding flow (email check, full onboarding & skipped optional fields)", async () => {
+  const newEmail = `onboarding_${Date.now()}@example.com`;
+
+  // 1. Check email availability before registration
+  const checkRes1 = await request(app)
+    .post("/api/auth/check-email")
+    .send({ email: newEmail });
+  assert.strictEqual(checkRes1.status, 200);
+  assert.strictEqual(checkRes1.body.data.available, true);
+
+  // 2. Full onboarding registration with athletic avatar and preferences
+  const fullRegRes = await request(app)
+    .post("/api/auth/register")
+    .send({
+      name: "Jordan Sparks",
+      email: newEmail,
+      password: "StrongPassword99!",
+      age: 26,
+      gender: "female",
+      height: 168,
+      currentWeight: 62,
+      targetWeight: 60,
+      fitnessGoals: ["muscle_gain", "strength"],
+      experienceLevel: "intermediate",
+      workoutPreferences: {
+        location: "gym",
+        daysPerWeek: "4",
+        duration: "45-60",
+        equipment: ["Dumbbells", "Barbell & Plates"],
+      },
+      dietPreference: "vegetarian",
+      nutritionGoal: "muscle_gain",
+      allergies: ["Nut-Free"],
+      avatarId: "spark",
+    });
+
+  assert.strictEqual(fullRegRes.status, 201);
+  assert.ok(fullRegRes.body.data.accessToken);
+  assert.strictEqual(fullRegRes.body.data.user.profileImage, "avatar:spark");
+  assert.strictEqual(fullRegRes.body.data.profile.dietPreference, "vegetarian");
+  assert.strictEqual(fullRegRes.body.data.profile.experienceLevel, "intermediate");
+  assert.deepStrictEqual(fullRegRes.body.data.profile.fitnessGoals, ["muscle_gain", "strength"]);
+
+  // 3. Email collision check after registration
+  const checkRes2 = await request(app)
+    .post("/api/auth/check-email")
+    .send({ email: newEmail });
+  assert.strictEqual(checkRes2.status, 200);
+  assert.strictEqual(checkRes2.body.data.available, false);
+
+  // 4. Registration with skipped optional fields (no weight, no height, prefer not to say)
+  const skippedEmail = `skipped_${Date.now()}@example.com`;
+  const skipRegRes = await request(app)
+    .post("/api/auth/register")
+    .send({
+      name: "Sam Taylor",
+      email: skippedEmail,
+      password: "SecurePass1234!",
+      gender: "prefer_not_to_say",
+      fitnessGoals: ["general_fitness"],
+    });
+
+  assert.strictEqual(skipRegRes.status, 201);
+  assert.strictEqual(skipRegRes.body.data.profile.height, null);
+  assert.strictEqual(skipRegRes.body.data.profile.currentWeight, null);
+  assert.strictEqual(skipRegRes.body.data.profile.gender, "prefer_not_to_say");
+
+  // 5. Duplicate email rejection
+  const dupRes = await request(app)
+    .post("/api/auth/register")
+    .send({
+      name: "Duplicate User",
+      email: skippedEmail,
+      password: "AnotherPassword123!",
+    });
+  assert.strictEqual(dupRes.status, 400);
+});
+
 test("Integration: Group creation and join via invite code", async () => {
   const createRes = await request(app)
     .post("/api/groups")

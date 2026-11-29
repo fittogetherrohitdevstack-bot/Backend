@@ -6,6 +6,7 @@ const Group = require("../Modals/Group");
 const Membership = require("../Modals/Membership");
 const FitnessProfile = require("../Modals/FitnessProfile");
 const WaterLog = require("../Modals/WaterLog");
+const WeightLog = require("../Modals/WeightLog");
 const asyncHandler = require("../Utils/asyncHandler");
 const { sendSuccess, sendError } = require("../Utils/apiResponse");
 const { getLocalDateString } = require("../Utils/date");
@@ -58,6 +59,19 @@ const setCookieOptions = () => ({
   domain: config.COOKIE_DOMAIN || undefined,
 });
 
+// @desc Check if email is available for registration
+// @route POST /api/auth/check-email
+const checkEmail = asyncHandler(async (req, res) => {
+  const { email } = req.body;
+  const normalizedEmail = (email || "").trim().toLowerCase();
+  const existing = await User.findOne({ email: normalizedEmail });
+  return sendSuccess(
+    res,
+    { available: !existing },
+    existing ? "An account with this email already exists" : "Email is available"
+  );
+});
+
 // @desc Register user
 // @route POST /api/auth/register
 const register = asyncHandler(async (req, res) => {
@@ -72,13 +86,20 @@ const register = asyncHandler(async (req, res) => {
     currentWeight,
     targetWeight,
     fitnessGoal,
-    activityLevel,
+    fitnessGoals,
+    experienceLevel,
+    workoutPreferences,
     dietPreference,
+    nutritionGoal,
+    allergies,
+    avatarId,
+    profileImage,
     inviteCode,
     needsOnboarding,
   } = req.body;
 
-  const existing = await User.findOne({ email: email.toLowerCase() });
+  const normalizedEmail = (email || "").trim().toLowerCase();
+  const existing = await User.findOne({ email: normalizedEmail });
   if (existing) {
     return sendError(res, "An account with this email already exists", 400);
   }
@@ -100,34 +121,59 @@ const register = asyncHandler(async (req, res) => {
     }
   }
 
+  // Resolve profile avatar
+  let resolvedProfileImage = "";
+  if (profileImage && typeof profileImage === "string") {
+    resolvedProfileImage = profileImage.trim();
+  } else if (avatarId && typeof avatarId === "string") {
+    const cleanId = avatarId.replace(/^avatar:/, "").trim();
+    if (PRESET_AVATAR_IDS.has(cleanId)) {
+      resolvedProfileImage = `avatar:${cleanId}`;
+    }
+  }
+
   const user = await User.create({
-    name,
-    email: email.toLowerCase(),
+    name: name.trim(),
+    email: normalizedEmail,
     password,
+    profileImage: resolvedProfileImage,
     timezone: timezone || config.DEFAULT_TIMEZONE,
-    needsOnboarding: Boolean(needsOnboarding || inviteCode),
+    needsOnboarding: Boolean(needsOnboarding),
+    onboardingCompleted: true,
   });
 
-  // Calculate customized starting targets
+  // Calculate baseline targets safely without inventing fake body metrics
+  const effectiveGender = gender && gender !== "prefer_not_to_say" ? gender : "male";
+  const primaryGoal =
+    fitnessGoal || (Array.isArray(fitnessGoals) && fitnessGoals[0]) || "maintenance";
   const tdeeCalc = calculateTDEE({
-    gender: gender || "male",
+    gender: effectiveGender,
     age: age || 25,
     heightCm: height || 175,
     weightKg: currentWeight || 70,
-    activityLevel: activityLevel || "moderate",
-    goal: fitnessGoal || "maintenance",
+    activityLevel: "moderate",
+    goal: primaryGoal,
   });
 
   const profile = await FitnessProfile.create({
     userId: user._id,
-    age: age || 25,
-    gender: gender || "male",
-    height: height || 175,
-    currentWeight: currentWeight || 70,
-    targetWeight: targetWeight || currentWeight || 70,
-    fitnessGoal: fitnessGoal || "maintenance",
-    activityLevel: activityLevel || "moderate",
+    age: age || null,
+    gender: gender || "prefer_not_to_say",
+    height: height || null,
+    currentWeight: currentWeight || null,
+    targetWeight: targetWeight || null,
+    fitnessGoal: primaryGoal,
+    fitnessGoals: Array.isArray(fitnessGoals) ? fitnessGoals : fitnessGoal ? [fitnessGoal] : [],
+    experienceLevel: experienceLevel || "beginner",
+    workoutPreferences: workoutPreferences || {
+      location: null,
+      daysPerWeek: null,
+      duration: null,
+      equipment: [],
+    },
     dietPreference: dietPreference || "non_vegetarian",
+    nutritionGoal: nutritionGoal || null,
+    allergies: Array.isArray(allergies) ? allergies : [],
     targets: tdeeCalc.targets,
     featureFlags: {
       reminders: true,
@@ -135,7 +181,20 @@ const register = asyncHandler(async (req, res) => {
       photoCheckins: true,
     },
     featureFlagsConfigured: true,
+    onboardingCompleted: true,
   });
+
+  // If user provided a starting weight, seed initial weight log entry
+  if (currentWeight && Number(currentWeight) >= 20 && Number(currentWeight) <= 400) {
+    const todayStr = getLocalDateString(new Date(), user.timezone);
+    await WeightLog.create({
+      userId: user._id,
+      date: todayStr,
+      weightKg: Number(currentWeight),
+      note: "Initial weigh-in from onboarding",
+      timeOfDay: "morning",
+    }).catch(() => {});
+  }
 
   let joinedGroup = null;
   if (inviteGroup) {
@@ -174,6 +233,7 @@ const register = asyncHandler(async (req, res) => {
         streakFreeze: user.streakFreeze,
         socialPrivacy: user.socialPrivacy,
         needsOnboarding: user.needsOnboarding,
+        onboardingCompleted: user.onboardingCompleted,
       },
       profile,
       joinedGroup,
@@ -735,6 +795,7 @@ const resetPassword = asyncHandler(async (req, res) => {
 });
 
 module.exports = {
+  checkEmail,
   register,
   login,
   refresh,

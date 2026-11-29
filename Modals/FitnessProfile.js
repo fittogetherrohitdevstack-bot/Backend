@@ -12,45 +12,90 @@ const fitnessProfileSchema = new mongoose.Schema(
       type: Number,
       min: 10,
       max: 120,
-      default: 25,
+      default: null,
     },
     gender: {
       type: String,
-      enum: ["male", "female", "other"],
-      default: "male",
+      enum: ["male", "female", "other", "prefer_not_to_say"],
+      default: "prefer_not_to_say",
     },
     height: {
       type: Number, // in cm
       min: 50,
       max: 300,
-      default: 175,
+      default: null,
     },
     currentWeight: {
       type: Number, // in kg
       min: 20,
       max: 500,
-      default: 70,
+      default: null,
     },
     targetWeight: {
       type: Number, // in kg
       min: 20,
       max: 500,
-      default: 68,
+      default: null,
     },
     fitnessGoal: {
       type: String,
-      enum: ["muscle_gain", "fat_loss", "maintenance", "general_fitness", "strength"],
+      enum: [
+        "muscle_gain",
+        "fat_loss",
+        "maintenance",
+        "general_fitness",
+        "strength",
+        "weight_gain",
+        "endurance",
+        "overall_fitness",
+      ],
       default: "maintenance",
+    },
+    fitnessGoals: {
+      type: [String],
+      default: [],
     },
     activityLevel: {
       type: String,
       enum: ["sedentary", "light", "moderate", "active", "very_active"],
       default: "moderate",
     },
+    experienceLevel: {
+      type: String,
+      enum: ["beginner", "intermediate", "advanced", null],
+      default: "beginner",
+    },
+    workoutPreferences: {
+      location: {
+        type: String,
+        enum: ["gym", "home", "both", null],
+        default: null,
+      },
+      daysPerWeek: {
+        type: String,
+        default: null,
+      },
+      duration: {
+        type: String,
+        default: null,
+      },
+      equipment: {
+        type: [String],
+        default: [],
+      },
+    },
     dietPreference: {
       type: String,
-      enum: ["vegetarian", "non_vegetarian", "vegan", "eggetarian", "custom"],
+      enum: ["vegetarian", "non_vegetarian", "vegan", "eggetarian", "other", "custom"],
       default: "non_vegetarian",
+    },
+    nutritionGoal: {
+      type: String,
+      default: null,
+    },
+    onboardingCompleted: {
+      type: Boolean,
+      default: true,
     },
     allergies: {
       type: [String],
