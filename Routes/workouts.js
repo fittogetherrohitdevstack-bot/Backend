@@ -45,8 +45,10 @@ router.post("/sessions", workoutController.saveWorkoutSession);
 router.patch("/sessions/:id", workoutController.updateWorkoutSession);
 
 // ==========================================
-// Analytics & Personal Records
+// Progress Visualizations & Analytics
 // ==========================================
+router.get("/analytics/strength-progression", workoutController.getStrengthProgression);
+router.get("/analytics/activity-heatmap", workoutController.getActivityHeatmap);
 router.get("/analytics/muscle-map", workoutController.getMuscleMapData);
 router.get("/analytics", workoutController.getWorkoutAnalytics);
 router.get("/records", workoutController.getPersonalRecords);

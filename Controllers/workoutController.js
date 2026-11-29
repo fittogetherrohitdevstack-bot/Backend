@@ -2171,89 +2171,581 @@ const getWorkoutAnalytics = asyncHandler(async (req, res) => {
   });
 });
 
-// @desc Get interactive body map data (Volume and sets per muscle group in past 7 and 30 days)
-// @route GET /api/workouts/analytics/muscle-map
-const getMuscleMapData = asyncHandler(async (req, res) => {
+// @desc Get exercise-wise strength progression across time ranges
+// @route GET /api/workouts/analytics/strength-progression
+const getStrengthProgression = asyncHandler(async (req, res) => {
+  const { exerciseId, exerciseName, identifier, timeRange = "90d" } = req.query;
   const todayStr = getLocalDateString(new Date(), req.user.timezone);
-  const past7DaysStr = addDaysToDateString(todayStr, -7);
-  const past30DaysStr = addDaysToDateString(todayStr, -30);
 
-  const recentSessions = await WorkoutSession.find({
+  // 1. Fetch all completed sessions for user to extract user exercises list & calculate progression
+  const allCompletedSessions = await WorkoutSession.find({
     userId: req.user._id,
     status: "completed",
-    date: { $gte: past30DaysStr },
   })
-    .sort({ date: -1 })
+    .sort({ date: -1, endTime: -1, createdAt: -1 })
     .lean();
 
-  const muscleGroups = [
-    "Chest",
-    "Back",
-    "Shoulders",
-    "Biceps",
-    "Triceps",
-    "Forearms",
-    "Legs",
-    "Abs",
-    "Full Body",
-  ];
-
-  const mapData = {};
-  muscleGroups.forEach((m) => {
-    mapData[m] = {
-      muscle: m,
-      past7DaysSets: 0,
-      past7DaysVolume: 0,
-      past30DaysSets: 0,
-      past30DaysVolume: 0,
-      lastTrainedDate: null,
-      trainedRecently: false, // trained in past 48h
-    };
-  });
-
-  recentSessions.forEach((s) => {
-    const isPast7Days = s.date >= past7DaysStr;
-    const isVeryRecent = addDaysToDateString(todayStr, -2) <= s.date;
-
-    (s.exercises || []).forEach((ex) => {
-      const muscle = ex.primaryMuscle || "Full Body";
-      if (!mapData[muscle]) {
-        mapData[muscle] = {
-          muscle,
-          past7DaysSets: 0,
-          past7DaysVolume: 0,
-          past30DaysSets: 0,
-          past30DaysVolume: 0,
-          lastTrainedDate: null,
-          trainedRecently: false,
-        };
-      }
-
-      const completedSets = (ex.sets || []).filter((st) => st.completed);
-      const setVolume = completedSets.reduce(
-        (sum, st) => sum + (st.weight || 0) * (st.reps || 0),
-        0
+  // 2. Build unique list of exercises user has ever logged with completed sets
+  const userExercisesMap = new Map();
+  allCompletedSessions.forEach((session) => {
+    (session.exercises || []).forEach((ex) => {
+      const validSets = (ex.sets || []).filter(
+        (s) => s.completed !== false && ((s.weight || 0) > 0 || (s.reps || 0) > 0)
       );
-
-      mapData[muscle].past30DaysSets += completedSets.length;
-      mapData[muscle].past30DaysVolume += setVolume;
-
-      if (isPast7Days) {
-        mapData[muscle].past7DaysSets += completedSets.length;
-        mapData[muscle].past7DaysVolume += setVolume;
-      }
-
-      if (!mapData[muscle].lastTrainedDate) {
-        mapData[muscle].lastTrainedDate = s.date;
-      }
-
-      if (isVeryRecent) {
-        mapData[muscle].trainedRecently = true;
+      if (validSets.length > 0 && ex.name) {
+        const key = ex.name.toLowerCase().trim();
+        if (!userExercisesMap.has(key)) {
+          userExercisesMap.set(key, {
+            id: ex.exerciseId ? ex.exerciseId.toString() : null,
+            name: ex.name,
+            primaryMuscle: ex.primaryMuscle || "Full Body",
+            sessionCount: 1,
+            lastTrainedDate: session.date,
+          });
+        } else {
+          const entry = userExercisesMap.get(key);
+          entry.sessionCount += 1;
+        }
       }
     });
   });
 
-  return sendSuccess(res, { muscleMap: Object.values(mapData) });
+  const userExercises = Array.from(userExercisesMap.values()).sort(
+    (a, b) => b.sessionCount - a.sessionCount || b.lastTrainedDate.localeCompare(a.lastTrainedDate)
+  );
+
+  // 3. Determine target exercise
+  const targetId =
+    identifier ||
+    exerciseId ||
+    exerciseName ||
+    (userExercises.length > 0 ? userExercises[0].name : "Barbell Bench Press");
+
+  // 4. Resolve exercise and aliases
+  const { exerciseDoc, queryNames } = await resolveExerciseAndAliases(targetId);
+
+  // 5. Date filter calculation based on timeRange
+  let startDateStr = null;
+  if (timeRange === "7d") startDateStr = addDaysToDateString(todayStr, -7);
+  else if (timeRange === "30d") startDateStr = addDaysToDateString(todayStr, -30);
+  else if (timeRange === "90d" || timeRange === "3m") startDateStr = addDaysToDateString(todayStr, -90);
+  else if (timeRange === "180d" || timeRange === "6m") startDateStr = addDaysToDateString(todayStr, -180);
+  else if (timeRange === "365d" || timeRange === "1y") startDateStr = addDaysToDateString(todayStr, -365);
+  // 'all' leaves startDateStr = null
+
+  // Chronological progression data points
+  const rawPoints = [];
+  let allTimeMaxWeight = 0;
+  let allTimeBestSet = null;
+
+  // Process all sessions chronologically for accurate PR / previous best tracking
+  const chronologicalSessions = [...allCompletedSessions].reverse();
+
+  chronologicalSessions.forEach((s) => {
+    const ex = (s.exercises || []).find((e) => {
+      if (exerciseDoc?._id && e.exerciseId && e.exerciseId.toString() === exerciseDoc._id.toString()) return true;
+      const eName = (e.name || "").toLowerCase().trim();
+      return queryNames.some((qn) => qn.toLowerCase().trim() === eName);
+    });
+
+    if (!ex) return;
+
+    const completedSets = (ex.sets || []).filter(
+      (st) => st.completed !== false && ((st.weight || 0) > 0 || (st.reps || 0) > 0)
+    );
+    if (completedSets.length === 0) return;
+
+    const maxWeight = Math.max(0, ...completedSets.map((st) => Number(st.weight) || 0));
+    const totalVolume = completedSets.reduce(
+      (sum, st) => sum + (Number(st.weight) || 0) * (Number(st.reps) || 0),
+      0
+    );
+    const totalReps = completedSets.reduce((sum, st) => sum + (Number(st.reps) || 0), 0);
+
+    // Find best set (highest weight; ties broken by reps)
+    const sortedSets = [...completedSets].sort((a, b) => {
+      const wDiff = (Number(b.weight) || 0) - (Number(a.weight) || 0);
+      if (wDiff !== 0) return wDiff;
+      return (Number(b.reps) || 0) - (Number(a.reps) || 0);
+    });
+    const bestSet = sortedSets[0] || { weight: 0, reps: 0 };
+    const est1RM = Math.round((bestSet.weight || 0) * (1 + (bestSet.reps || 0) / 30) * 10) / 10;
+
+    const point = {
+      date: s.date,
+      sessionId: s._id,
+      workoutName: s.workoutName || "Workout Session",
+      maxWeight,
+      totalVolume: Math.round(totalVolume),
+      totalReps,
+      setsCount: completedSets.length,
+      bestSet: {
+        weight: bestSet.weight,
+        reps: bestSet.reps,
+      },
+      estimated1RM: est1RM,
+      sets: completedSets.map((st) => ({
+        setNumber: st.setNumber,
+        weight: st.weight,
+        reps: st.reps,
+        isPR: Boolean(st.isPR),
+      })),
+    };
+
+    if (maxWeight > allTimeMaxWeight) {
+      allTimeMaxWeight = maxWeight;
+      allTimeBestSet = { ...bestSet, date: s.date };
+    }
+
+    rawPoints.push(point);
+  });
+
+  // Filter points within selected time range
+  const progression = rawPoints.filter((pt) => {
+    if (startDateStr && pt.date < startDateStr) return false;
+    return true;
+  });
+
+  // Calculate Personal Record and Previous Best
+  const canonicalName = exerciseDoc?.name || targetId;
+  const prDoc = await PersonalRecord.findOne({
+    userId: req.user._id,
+    $or: [
+      ...(exerciseDoc?._id ? [{ exerciseId: exerciseDoc._id }] : []),
+      { exerciseName: new RegExp(`^${canonicalName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") },
+    ],
+  }).lean();
+
+  const currentPRWeight = prDoc?.bestWeight || allTimeMaxWeight;
+  const currentPRReps = prDoc?.bestReps || allTimeBestSet?.reps || 0;
+
+  // Find previous best weight prior to current PR session
+  let previousBestWeight = 0;
+  let previousBestReps = 0;
+  for (let i = rawPoints.length - 1; i >= 0; i--) {
+    const pt = rawPoints[i];
+    if (pt.maxWeight < currentPRWeight && pt.maxWeight > previousBestWeight) {
+      previousBestWeight = pt.maxWeight;
+      previousBestReps = pt.bestSet?.reps || 0;
+    }
+  }
+  if (previousBestWeight === 0 && rawPoints.length > 1) {
+    previousBestWeight = rawPoints[rawPoints.length - 2].maxWeight;
+    previousBestReps = rawPoints[rawPoints.length - 2].bestSet?.reps || 0;
+  }
+
+  // Range stats
+  const periodMaxWeight = progression.length > 0 ? Math.max(...progression.map((p) => p.maxWeight)) : 0;
+  const periodTotalVolume = progression.reduce((sum, p) => sum + p.totalVolume, 0);
+  const periodTotalSets = progression.reduce((sum, p) => sum + p.setsCount, 0);
+
+  const firstPoint = progression[0];
+  const lastPoint = progression[progression.length - 1];
+  const weightChange = firstPoint && lastPoint ? Math.round((lastPoint.maxWeight - firstPoint.maxWeight) * 10) / 10 : 0;
+  const weightChangePercent =
+    firstPoint && firstPoint.maxWeight > 0
+      ? Math.round((weightChange / firstPoint.maxWeight) * 1000) / 10
+      : 0;
+
+  return sendSuccess(res, {
+    exercise: {
+      id: exerciseDoc?._id || null,
+      name: canonicalName,
+      primaryMuscle:
+        exerciseDoc?.primaryMuscle ||
+        userExercises.find((e) => e.name.toLowerCase() === targetId.toLowerCase())?.primaryMuscle ||
+        "Full Body",
+      equipment: exerciseDoc?.equipment || "",
+    },
+    timeRange,
+    progression,
+    stats: {
+      currentPR: {
+        weight: currentPRWeight,
+        reps: currentPRReps,
+        estimated1RM: prDoc?.estimatedOneRepMax || Math.round(currentPRWeight * (1 + currentPRReps / 30) * 10) / 10,
+        date: prDoc?.achievedAt ? getLocalDateString(prDoc.achievedAt, req.user.timezone) : allTimeBestSet?.date || null,
+      },
+      previousBest: {
+        weight: previousBestWeight,
+        reps: previousBestReps,
+      },
+      maxWeight: periodMaxWeight,
+      totalVolume: periodTotalVolume,
+      totalSets: periodTotalSets,
+      weightChange,
+      weightChangePercent,
+      totalSessionsInRange: progression.length,
+    },
+    userExercises,
+  });
+});
+
+// @desc Get interactive body map data (Volume and sets per muscle group across 14 muscle groups)
+// @route GET /api/workouts/analytics/muscle-map
+const getMuscleMapData = asyncHandler(async (req, res) => {
+  const { timeRange = "7d" } = req.query;
+  const todayStr = getLocalDateString(new Date(), req.user.timezone);
+
+  let filterDateStr = addDaysToDateString(todayStr, -7);
+  if (timeRange === "30d") filterDateStr = addDaysToDateString(todayStr, -30);
+  else if (timeRange === "90d" || timeRange === "3m") filterDateStr = addDaysToDateString(todayStr, -90);
+  else if (timeRange === "all") filterDateStr = null;
+
+  const sessions = await WorkoutSession.find({
+    userId: req.user._id,
+    status: "completed",
+    ...(filterDateStr ? { date: { $gte: filterDateStr } } : {}),
+  })
+    .sort({ date: -1 })
+    .lean();
+
+  const CANONICAL_MUSCLES = [
+    "Chest",
+    "Shoulders",
+    "Biceps",
+    "Triceps",
+    "Forearms",
+    "Abs",
+    "Obliques",
+    "Upper Back",
+    "Lower Back",
+    "Lats",
+    "Glutes",
+    "Quadriceps",
+    "Hamstrings",
+    "Calves",
+  ];
+
+  const mapData = {};
+  CANONICAL_MUSCLES.forEach((m) => {
+    mapData[m] = {
+      muscle: m,
+      setsCount: 0,
+      volumeKg: 0,
+      workoutCount: 0,
+      workoutIds: new Set(),
+      lastTrainedDate: null,
+      trainedRecently: false, // in past 48h
+      intensityLevel: 0, // 0 = None, 1 = Light, 2 = Moderate, 3 = Intense
+      recentExercisesMap: new Map(),
+      weeklySetsMap: {},
+    };
+  });
+
+  const MUSCLE_MAPPER = {
+    chest: ["Chest"],
+    pectorals: ["Chest"],
+    "pectoralis major": ["Chest"],
+    shoulders: ["Shoulders"],
+    delts: ["Shoulders"],
+    deltoids: ["Shoulders"],
+    biceps: ["Biceps"],
+    "biceps brachii": ["Biceps"],
+    triceps: ["Triceps"],
+    "triceps brachii": ["Triceps"],
+    forearms: ["Forearms"],
+    wrists: ["Forearms"],
+    abs: ["Abs"],
+    abdominals: ["Abs"],
+    core: ["Abs"],
+    waist: ["Abs"],
+    obliques: ["Obliques"],
+    "upper back": ["Upper Back"],
+    traps: ["Upper Back"],
+    trapezius: ["Upper Back"],
+    rhomboids: ["Upper Back"],
+    back: ["Upper Back", "Lats"],
+    lats: ["Lats"],
+    "latissimus dorsi": ["Lats"],
+    "lower back": ["Lower Back"],
+    "erector spinae": ["Lower Back"],
+    spine: ["Lower Back"],
+    glutes: ["Glutes"],
+    "gluteus maximus": ["Glutes"],
+    "gluteus medius": ["Glutes"],
+    quads: ["Quadriceps"],
+    quadriceps: ["Quadriceps"],
+    legs: ["Quadriceps", "Hamstrings", "Calves"],
+    "upper legs": ["Quadriceps", "Hamstrings"],
+    hamstrings: ["Hamstrings"],
+    "biceps femoris": ["Hamstrings"],
+    calves: ["Calves"],
+    gastrocnemius: ["Calves"],
+    soleus: ["Calves"],
+    "lower legs": ["Calves"],
+    "full body": ["Chest", "Upper Back", "Quadriceps"],
+  };
+
+  const normalizeToCanonical = (rawMuscle) => {
+    if (!rawMuscle) return ["Full Body"];
+    const key = rawMuscle.toLowerCase().trim();
+    return MUSCLE_MAPPER[key] || [rawMuscle];
+  };
+
+  const past2DaysStr = addDaysToDateString(todayStr, -2);
+
+  sessions.forEach((s) => {
+    const isVeryRecent = s.date >= past2DaysStr;
+    const { weekStart } = getISOWeekDetails(s.date);
+
+    (s.exercises || []).forEach((ex) => {
+      const canonicalList = normalizeToCanonical(ex.primaryMuscle);
+      const completedSets = (ex.sets || []).filter(
+        (st) => st.completed !== false && ((st.weight || 0) > 0 || (st.reps || 0) > 0)
+      );
+      if (completedSets.length === 0) return;
+
+      const setVolume = completedSets.reduce(
+        (sum, st) => sum + (Number(st.weight) || 0) * (Number(st.reps) || 0),
+        0
+      );
+      const maxWeight = Math.max(0, ...completedSets.map((st) => Number(st.weight) || 0));
+
+      canonicalList.forEach((muscle) => {
+        if (!mapData[muscle]) return;
+
+        mapData[muscle].setsCount += completedSets.length;
+        mapData[muscle].volumeKg += Math.round(setVolume);
+        mapData[muscle].workoutIds.add(s._id.toString());
+
+        if (!mapData[muscle].lastTrainedDate || s.date > mapData[muscle].lastTrainedDate) {
+          mapData[muscle].lastTrainedDate = s.date;
+        }
+
+        if (isVeryRecent) {
+          mapData[muscle].trainedRecently = true;
+        }
+
+        // Exercises breakdown for this muscle
+        const exName = ex.name;
+        if (!mapData[muscle].recentExercisesMap.has(exName)) {
+          mapData[muscle].recentExercisesMap.set(exName, {
+            name: exName,
+            setsCount: completedSets.length,
+            maxWeight,
+            totalVolume: Math.round(setVolume),
+            lastDate: s.date,
+          });
+        } else {
+          const exEntry = mapData[muscle].recentExercisesMap.get(exName);
+          exEntry.setsCount += completedSets.length;
+          exEntry.maxWeight = Math.max(exEntry.maxWeight, maxWeight);
+          exEntry.totalVolume += Math.round(setVolume);
+          if (s.date > exEntry.lastDate) exEntry.lastDate = s.date;
+        }
+
+        // Weekly trend
+        mapData[muscle].weeklySetsMap[weekStart] =
+          (mapData[muscle].weeklySetsMap[weekStart] || 0) + completedSets.length;
+      });
+    });
+  });
+
+  // Calculate intensity levels and finalize structure
+  const result = CANONICAL_MUSCLES.map((muscleName) => {
+    const item = mapData[muscleName];
+    const sets = item.setsCount;
+    let intensityLevel = 0;
+    if (sets >= 10) intensityLevel = 3; // Intense
+    else if (sets >= 5) intensityLevel = 2; // Moderate
+    else if (sets >= 1) intensityLevel = 1; // Light
+
+    const recentExercises = Array.from(item.recentExercisesMap.values())
+      .sort((a, b) => b.setsCount - a.setsCount)
+      .slice(0, 5);
+
+    const historyTrend = Object.entries(item.weeklySetsMap)
+      .map(([week, count]) => ({ week, sets: count }))
+      .sort((a, b) => a.week.localeCompare(b.week));
+
+    return {
+      muscle: item.muscle,
+      setsCount: item.setsCount,
+      volumeKg: item.volumeKg,
+      workoutCount: item.workoutIds.size,
+      lastTrainedDate: item.lastTrainedDate,
+      trainedRecently: item.trainedRecently,
+      intensityLevel,
+      recentExercises,
+      historyTrend,
+    };
+  });
+
+  return sendSuccess(res, {
+    timeRange,
+    muscleMap: result,
+    totalMusclesTrained: result.filter((m) => m.setsCount > 0).length,
+  });
+});
+
+// @desc Get complete calendar fitness activity heatmap (52 weeks, daily streaks, volume, intensity)
+// @route GET /api/workouts/analytics/activity-heatmap
+const getActivityHeatmap = asyncHandler(async (req, res) => {
+  const { year: reqYear } = req.query;
+  const todayStr = getLocalDateString(new Date(), req.user.timezone);
+  const currentYear = Number(todayStr.split("-")[0]);
+  const targetYear = reqYear && reqYear !== "trailing" ? Number(reqYear) : currentYear;
+
+  const isTrailing = reqYear === "trailing";
+  let startDateStr = `${targetYear}-01-01`;
+  let endDateStr = `${targetYear}-12-31`;
+
+  if (isTrailing) {
+    startDateStr = addDaysToDateString(todayStr, -364);
+    endDateStr = todayStr;
+  }
+
+  // Fetch all sessions in date window
+  const sessions = await WorkoutSession.find({
+    userId: req.user._id,
+    date: { $gte: startDateStr, $lte: endDateStr },
+  })
+    .sort({ date: 1 })
+    .lean();
+
+  // Index sessions by date
+  const sessionMap = new Map();
+  sessions.forEach((s) => {
+    if (!sessionMap.has(s.date)) {
+      sessionMap.set(s.date, [s]);
+    } else {
+      sessionMap.get(s.date).push(s);
+    }
+  });
+
+  // Generate complete days array
+  const days = [];
+  let runnerStr = startDateStr;
+  let totalActiveDays = 0;
+  let totalWorkouts = 0;
+  let totalYearVolume = 0;
+  let totalYearMinutes = 0;
+
+  // Day of week frequency tracker
+  const weekdayCounts = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0 };
+
+  while (runnerStr <= endDateStr) {
+    const daySessions = sessionMap.get(runnerStr) || [];
+    const completedList = daySessions.filter((s) => s.status === "completed");
+    const isRest = daySessions.some((s) => s.status === "rest");
+
+    let level = 0;
+    let workoutName = "";
+    let durationMinutes = 0;
+    let totalVolumeKg = 0;
+    let exercisesCount = 0;
+    let setsCount = 0;
+    let targetMuscles = [];
+
+    if (completedList.length > 0) {
+      totalActiveDays++;
+      totalWorkouts += completedList.length;
+
+      const dayOfWeek = getDayOfWeek(runnerStr);
+      weekdayCounts[dayOfWeek] += 1;
+
+      workoutName = completedList.map((s) => s.workoutName || "Workout").join(", ");
+      durationMinutes = completedList.reduce((sum, s) => sum + (s.durationMinutes || 0), 0);
+      totalVolumeKg = completedList.reduce((sum, s) => sum + (s.totalVolumeKg || 0), 0);
+      totalYearVolume += totalVolumeKg;
+      totalYearMinutes += durationMinutes;
+
+      completedList.forEach((s) => {
+        exercisesCount += (s.exercises || []).length;
+        (s.exercises || []).forEach((ex) => {
+          setsCount += (ex.sets || []).filter((st) => st.completed !== false).length;
+        });
+        targetMuscles.push(...(s.targetMuscles || []));
+      });
+
+      targetMuscles = Array.from(new Set(targetMuscles));
+
+      // Calculate intensity level: 1 (Light), 2 (Moderate), 3 (Solid), 4 (Intense)
+      if (durationMinutes >= 75 || totalVolumeKg >= 12000) level = 4;
+      else if (durationMinutes >= 50 || totalVolumeKg >= 6000) level = 3;
+      else if (durationMinutes >= 30 || totalVolumeKg >= 2500) level = 2;
+      else level = 1;
+    } else if (isRest) {
+      workoutName = "Rest Day";
+      level = 0; // Distinct status
+    }
+
+    days.push({
+      date: runnerStr,
+      status: completedList.length > 0 ? "completed" : isRest ? "rest" : "none",
+      level,
+      workoutCount: completedList.length,
+      workoutName,
+      durationMinutes,
+      totalVolumeKg: Math.round(totalVolumeKg),
+      exercisesCount,
+      setsCount,
+      targetMuscles,
+      isRest,
+    });
+
+    runnerStr = addDaysToDateString(runnerStr, 1);
+  }
+
+  // Calculate streaks
+  let currentStreak = 0;
+  let longestStreak = 0;
+  let tempStreak = 0;
+
+  // Compute longest streak across the generated days
+  days.forEach((day) => {
+    if (day.status === "completed") {
+      tempStreak++;
+      if (tempStreak > longestStreak) longestStreak = tempStreak;
+    } else {
+      tempStreak = 0;
+    }
+  });
+
+  // Calculate current streak ending today or yesterday
+  let checkDateStr = todayStr;
+  const todayEntry = days.find((d) => d.date === checkDateStr);
+  if (!todayEntry || todayEntry.status !== "completed") {
+    // If today hasn't been completed yet, check if yesterday was active
+    checkDateStr = addDaysToDateString(todayStr, -1);
+  }
+
+  while (true) {
+    const entry = days.find((d) => d.date === checkDateStr);
+    if (entry && entry.status === "completed") {
+      currentStreak++;
+      checkDateStr = addDaysToDateString(checkDateStr, -1);
+    } else {
+      break;
+    }
+  }
+
+  const WEEKDAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+  let maxDayCount = -1;
+  let mostActiveDayOfWeek = "Monday";
+  Object.entries(weekdayCounts).forEach(([dayNum, count]) => {
+    if (count > maxDayCount) {
+      maxDayCount = count;
+      mostActiveDayOfWeek = WEEKDAY_NAMES[Number(dayNum)];
+    }
+  });
+
+  return sendSuccess(res, {
+    year: targetYear,
+    startDate: startDateStr,
+    endDate: endDateStr,
+    days,
+    stats: {
+      totalActiveDays,
+      totalWorkouts,
+      currentStreak,
+      longestStreak,
+      totalVolumeKg: Math.round(totalYearVolume),
+      totalMinutes: totalYearMinutes,
+      mostActiveDayOfWeek: totalWorkouts > 0 ? mostActiveDayOfWeek : "None yet",
+    },
+  });
 });
 
 // @desc Get all personal records with history
@@ -2591,6 +3083,8 @@ module.exports = {
   deleteCompletedWorkoutSession,
   getWorkoutAnalytics,
   getMuscleMapData,
+  getStrengthProgression,
+  getActivityHeatmap,
   getPersonalRecords,
   // Legacy
   saveWorkoutSession,
