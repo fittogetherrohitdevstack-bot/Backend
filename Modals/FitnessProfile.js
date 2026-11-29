@@ -107,6 +107,7 @@ const fitnessProfileSchema = new mongoose.Schema(
       carbs: { type: Number, default: 250 },   // grams
       fats: { type: Number, default: 60 },     // grams
       waterMl: { type: Number, default: 3000 },// ml
+      sleepHours: { type: Number, default: 8, min: 4, max: 14 }, // target daily sleep hours
     },
     privacy: {
       weight: {
