@@ -3,6 +3,8 @@ const WorkoutSession = require("../Modals/WorkoutSession");
 const PersonalRecord = require("../Modals/PersonalRecord");
 const MealLog = require("../Modals/MealLog");
 const SleepLog = require("../Modals/SleepLog");
+const WaterLog = require("../Modals/WaterLog");
+const FitnessProfile = require("../Modals/FitnessProfile");
 const User = require("../Modals/User");
 const fitnessContextService = require("../Services/fitnessContextService");
 const { fastRuleMatch, callGeminiNLU } = require("../Services/voiceIntentService");
@@ -70,6 +72,13 @@ const processVoiceMessage = async (req, res) => {
         const target = context.todayNutrition?.proteinTarget ?? 140;
         nluResult.reply = `Aaj ka protein intake ${prot}g hai (Target: ${target}g). 💪`;
         nluResult.spokenReply = `Aapne ${prot} grams protein liya hai.`;
+      } else if (ruleMatch.intent === "GET_WATER") {
+        const waterConsumed = context.todayWater?.waterConsumed ?? 0;
+        const waterTarget = context.todayWater?.waterTarget ?? 3000;
+        const displayConsumed = waterConsumed >= 1000 ? `${(waterConsumed / 1000).toFixed(1)}L` : `${waterConsumed}ml`;
+        const displayTarget = waterTarget >= 1000 ? `${(waterTarget / 1000).toFixed(1)}L` : `${waterTarget}ml`;
+        nluResult.reply = `Aaj aapne ${displayConsumed} paani piya hai (Target: ${displayTarget}). 💧`;
+        nluResult.spokenReply = `Aaj ${displayConsumed} water intake hua hai.`;
       } else if (ruleMatch.intent === "GET_SLEEP_SUMMARY") {
         const lastSleep = Array.isArray(context.recentSleep) ? context.recentSleep[0] : context.recentSleep;
         if (lastSleep) {
@@ -138,6 +147,67 @@ const processVoiceMessage = async (req, res) => {
         entities: nluResult.entities,
         requiresConfirmation: false,
       };
+    } else if (nluResult.intent === "LOG_WATER") {
+      const amountMl = Number(nluResult.entities?.amountMl) || 250;
+      const today = getLocalDateString(new Date(), timezone);
+
+      try {
+        const profile = await FitnessProfile.findOne({ userId }).lean();
+        const resolvedTarget = profile?.targets?.waterMl || 3000;
+
+        let waterLog = await WaterLog.findOne({ userId, date: today });
+        if (!waterLog) {
+          waterLog = new WaterLog({
+            userId,
+            date: today,
+            targetMl: resolvedTarget,
+            entries: [],
+          });
+        }
+
+        waterLog.entries.push({
+          amountMl,
+          consumedAt: new Date(),
+        });
+
+        await waterLog.save();
+
+        const totalConsumed = waterLog.entries.reduce((sum, e) => sum + e.amountMl, 0);
+        const displayAmount =
+          amountMl >= 1000
+            ? `${(amountMl / 1000).toFixed(amountMl % 1000 === 0 ? 0 : 1)}L`
+            : `${amountMl}ml`;
+        const displayTotal =
+          totalConsumed >= 1000
+            ? `${(totalConsumed / 1000).toFixed(totalConsumed % 1000 === 0 ? 0 : 1)}L`
+            : `${totalConsumed}ml`;
+        const displayTarget =
+          waterLog.targetMl >= 1000
+            ? `${(waterLog.targetMl / 1000).toFixed(waterLog.targetMl % 1000 === 0 ? 0 : 1)}L`
+            : `${waterLog.targetMl}ml`;
+
+        try {
+          await syncDailyHabitPoints({
+            userId,
+            dateStr: today,
+            habitType: "water",
+            points: 10,
+            reason: "Logged water via Voice Assistant",
+          });
+          await clearHabitPenalty(userId, today, "water");
+        } catch (_) {}
+
+        nluResult.reply = `${displayAmount} (${amountMl}ml) paani add kar diya hai! Aaj ka total ${displayTotal} / ${displayTarget} ho gaya. Stay hydrated! 💧`;
+        nluResult.spokenReply = `${displayAmount} water logged. Total ${displayTotal} today.`;
+
+        proposedAction = {
+          intent: "LOG_WATER",
+          entities: { amountMl, totalConsumed, targetMl: waterLog.targetMl },
+          requiresConfirmation: false,
+        };
+      } catch (waterErr) {
+        console.error("[VoiceController] Error logging water:", waterErr);
+      }
     }
 
     // 5. Save conversation history
@@ -458,6 +528,55 @@ const confirmVoiceAction = async (req, res) => {
         quality,
         morningFeeling,
         message: `Sleep record saved: ${durationHours} hours (Quality: ${quality}/5, Feeling: ${morningFeeling}) 🌙`,
+      };
+    }
+
+    // 5. LOG_WATER
+    else if (intent === "LOG_WATER") {
+      const amountMl = Number(entities.amountMl) || 250;
+      const profile = await FitnessProfile.findOne({ userId }).lean();
+      const resolvedTarget = profile?.targets?.waterMl || 3000;
+
+      let waterLog = await WaterLog.findOne({ userId, date: today });
+      if (!waterLog) {
+        waterLog = new WaterLog({
+          userId,
+          date: today,
+          targetMl: resolvedTarget,
+          entries: [],
+        });
+      }
+
+      waterLog.entries.push({
+        amountMl,
+        consumedAt: new Date(),
+      });
+
+      await waterLog.save();
+
+      const totalConsumed = waterLog.entries.reduce((sum, e) => sum + e.amountMl, 0);
+
+      try {
+        await syncDailyHabitPoints({
+          userId,
+          dateStr: today,
+          habitType: "water",
+          points: 10,
+          reason: "Logged water via Voice Assistant",
+        });
+        await clearHabitPenalty(userId, today, "water");
+      } catch (_) {}
+
+      const displayAmount =
+        amountMl >= 1000
+          ? `${(amountMl / 1000).toFixed(amountMl % 1000 === 0 ? 0 : 1)}L`
+          : `${amountMl}ml`;
+
+      executionResult = {
+        amountMl,
+        totalConsumed,
+        targetMl: waterLog.targetMl,
+        message: `${displayAmount} (${amountMl}ml) water added successfully! Total today: ${totalConsumed}ml. 💧`,
       };
     } else {
       return sendError(res, `Unknown or unsupported intent: ${intent}`, 400);

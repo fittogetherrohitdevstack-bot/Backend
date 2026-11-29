@@ -5,11 +5,11 @@ const protect = require("../Middleware/auth");
 
 router.use(protect);
 
-router.post("/assistant/message", voiceController.processVoiceMessage);
-router.post("/assistant/confirm", voiceController.confirmVoiceAction);
-router.get("/assistant/history", voiceController.getVoiceHistory);
-router.delete("/assistant/history", voiceController.clearVoiceHistory);
-router.get("/assistant/settings", voiceController.getVoiceSettings);
-router.patch("/assistant/settings", voiceController.updateVoiceSettings);
+router.post(["/assistant/message", "/message", "/"], voiceController.processVoiceMessage);
+router.post(["/assistant/confirm", "/confirm"], voiceController.confirmVoiceAction);
+router.get(["/assistant/history", "/history"], voiceController.getVoiceHistory);
+router.delete(["/assistant/history", "/history"], voiceController.clearVoiceHistory);
+router.get(["/assistant/settings", "/settings"], voiceController.getVoiceSettings);
+router.patch(["/assistant/settings", "/settings"], voiceController.updateVoiceSettings);
 
 module.exports = router;

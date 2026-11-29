@@ -316,6 +316,80 @@ function fastRuleMatch(query = "") {
     };
   }
 
+  // 6. Water / Hydration Tracking ("1 liter pani add kar", "500ml water", "ek glass paani", "pani add karo")
+  if (
+    q.includes("pani") ||
+    q.includes("paani") ||
+    q.includes("water") ||
+    q.includes("hydration")
+  ) {
+    if (
+      q.includes("kitna") ||
+      q.includes("kitni") ||
+      q.includes("bata") ||
+      q.includes("summary") ||
+      q.includes("intake") ||
+      q.includes("total")
+    ) {
+      return {
+        intent: "GET_WATER",
+        entities: {},
+        confidence: 0.95,
+        requiresConfirmation: false,
+        reply: null, // Populated from DB context in controller
+      };
+    }
+
+    // Extract amount: e.g. "1 liter", "1.5 ltr", "2 litre", "500 ml", "250ml", "2 glass", "ek glass"
+    let amountMl = 250; // default 1 glass (250ml)
+
+    const literMatch = q.match(/(\d+(?:\.\d+)?)\s*(?:liter|litre|ltr|l)\b/);
+    const mlMatch = q.match(/(\d+)\s*(?:ml|milli|milliliter)\b/);
+    const glassMatch = q.match(/(\d+)\s*(?:glass|gilaas|cup)\b/);
+
+    if (literMatch) {
+      amountMl = Math.round(parseFloat(literMatch[1]) * 1000);
+    } else if (mlMatch) {
+      amountMl = parseInt(mlMatch[1], 10);
+    } else if (glassMatch) {
+      amountMl = parseInt(glassMatch[1], 10) * 250;
+    } else if (
+      q.includes("adha liter") ||
+      q.includes("aadha liter") ||
+      q.includes("half liter") ||
+      q.includes("aadha ltr")
+    ) {
+      amountMl = 500;
+    } else {
+      for (const [w, val] of Object.entries(HINGLISH_NUMBER_WORDS)) {
+        if (q.includes(`${w} glass`) || q.includes(`${w} gilaas`)) {
+          amountMl = val * 250;
+          break;
+        } else if (q.includes(`${w} liter`) || q.includes(`${w} litre`)) {
+          amountMl = val * 1000;
+          break;
+        }
+      }
+    }
+
+    const displayAmount =
+      amountMl >= 1000
+        ? `${(amountMl / 1000).toFixed(amountMl % 1000 === 0 ? 0 : 1)}L`
+        : `${amountMl}ml`;
+
+    return {
+      intent: "LOG_WATER",
+      entities: {
+        amountMl,
+        displayAmount,
+      },
+      confidence: 0.98,
+      requiresConfirmation: false,
+      reply: `${displayAmount} (${amountMl}ml) paani add kar diya hai! Stay hydrated! 💧`,
+      spokenReply: `${displayAmount} water logged. Stay hydrated!`,
+    };
+  }
+
   return null;
 }
 
@@ -355,6 +429,8 @@ YOUR RULES:
    - LOG_MEAL (entities: { foodDescription, mealSlot }, requiresConfirmation: true)
    - GET_CALORIES
    - GET_PROTEIN
+   - LOG_WATER (entities: { amountMl }, requiresConfirmation: false)
+   - GET_WATER
    - LOG_SLEEP (entities: { durationHours, quality }, requiresConfirmation: true)
    - GET_SLEEP_SUMMARY
    - GET_WEEKLY_PROGRESS
@@ -389,8 +465,9 @@ Respond ONLY with the JSON object:`;
   });
 
   const models = [
-    "gemini-3-flash-preview",
-    "gemini-flash-lite-latest",
+    "gemini-2.0-flash",
+    "gemini-1.5-flash",
+    "gemini-1.5-flash-8b",
   ];
 
   for (const model of models) {

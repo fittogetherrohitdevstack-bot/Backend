@@ -2,6 +2,7 @@ const WorkoutSession = require("../Modals/WorkoutSession");
 const PersonalRecord = require("../Modals/PersonalRecord");
 const MealLog = require("../Modals/MealLog");
 const SleepLog = require("../Modals/SleepLog");
+const WaterLog = require("../Modals/WaterLog");
 const FitnessProfile = require("../Modals/FitnessProfile");
 const User = require("../Modals/User");
 const { getLocalDateString } = require("../Utils/date");
@@ -203,6 +204,28 @@ class FitnessContextService {
             wakeTime: s.wakeTime,
           }));
         }
+      } catch (_) {}
+    }
+
+    // 6. Water Context (if water, pani, paani, hydration mentioned)
+    if (
+      queryLower.includes("water") ||
+      queryLower.includes("pani") ||
+      queryLower.includes("paani") ||
+      queryLower.includes("hydration")
+    ) {
+      try {
+        const waterLog = await WaterLog.findOne({ userId, date: today }).lean();
+        const consumedMl = waterLog
+          ? (waterLog.entries || []).reduce((sum, e) => sum + (e.amountMl || 0), 0)
+          : 0;
+        const targetMl = waterLog?.targetMl || profile?.targets?.waterMl || 3000;
+
+        context.todayWater = {
+          waterConsumed: consumedMl,
+          waterTarget: targetMl,
+          entriesCount: waterLog?.entries?.length || 0,
+        };
       } catch (_) {}
     }
 
