@@ -57,6 +57,12 @@ const userSchema = new mongoose.Schema(
       showWeightInRecap: { type: Boolean, default: false },
       allowNudges: { type: Boolean, default: true },
     },
+    voiceSettings: {
+      language: { type: String, default: "hinglish" },
+      autoSpeak: { type: Boolean, default: true },
+      voiceName: { type: String, default: "en-IN" },
+      hapticsEnabled: { type: Boolean, default: true },
+    },
     needsOnboarding: {
       type: Boolean,
       default: false,

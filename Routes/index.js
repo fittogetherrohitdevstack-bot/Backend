@@ -23,5 +23,6 @@ router.use("/moments", require("./moments"));
 router.use("/chat", require("./chat"));
 router.use("/squads", require("./chat"));
 router.use("/sleep", require("./sleep"));
+router.use("/voice", require("./voice"));
 
 module.exports = router;
