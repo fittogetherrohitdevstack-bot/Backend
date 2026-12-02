@@ -902,20 +902,35 @@ const parseMealOffline = (input = "", requestedMealSlot = null) => {
 
     // Find best match in FOOD_DATABASE (longest name match first)
     let bestFood = null;
+    let bestMatchName = "";
     let bestMatchLen = 0;
 
     for (const food of FOOD_DATABASE) {
       for (const name of food.names) {
-        // Use word boundary or substring inclusion
         const regex = new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i");
-        if ((regex.test(lowerPart) || lowerPart.includes(name)) && name.length > bestMatchLen) {
+        if (regex.test(lowerPart) && name.length > bestMatchLen) {
           bestFood = food;
+          bestMatchName = name;
           bestMatchLen = name.length;
         }
       }
     }
 
-    if (bestFood) {
+    // Check if phrase contains extra meaningful modifiers beyond numbers, units, and matched food name
+    let hasUnmatchedModifiers = false;
+    if (bestFood && bestMatchName) {
+      const leftover = lowerPart
+        .replace(new RegExp(`\\b${bestMatchName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "gi"), " ")
+        .replace(/\b\d+(?:\.\d+)?\b/g, " ")
+        .replace(/\b(?:g|gm|gms|gram|grams|ml|kg|kgs|cup|cups|slice|slices|bowl|bowls|katori|piece|pieces|pcs|pc|plate|plates|serving|servings|tbsp|tsp|glass|glasses|of|the|a|an|one|two|three|four|five|six|seven|eight|nine|ten|half|boiled|fresh|plain|cooked)\b/gi, " ")
+        .replace(/[^a-z]/gi, " ")
+        .trim();
+      if (leftover.length > 0) {
+        hasUnmatchedModifiers = true;
+      }
+    }
+
+    if (bestFood && !hasUnmatchedModifiers) {
       const unit = specifiedUnit || bestFood.defaultUnit || "g";
       let calories = 0;
       let protein = 0;
@@ -1011,6 +1026,71 @@ const parseMealOffline = (input = "", requestedMealSlot = null) => {
 const geminiHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 5 });
 
 /**
+ * Strip optional markdown code fences and normalize parsed JSON from Gemini.
+ */
+const parseGeminiJsonText = (rawText = "") => {
+  const cleaned = String(rawText || "")
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/```$/i, "")
+    .trim();
+  return JSON.parse(cleaned);
+};
+
+/**
+ * Normalize Gemini output whether it returns an object { items }, a 1-element array [{ items }], or an array of items.
+ */
+const normalizeGeminiMealResponse = (rawParsed, requestedMealSlot = null, promptText = "") => {
+  let obj = rawParsed;
+  if (Array.isArray(obj)) {
+    if (obj.length > 0 && obj[0] && Array.isArray(obj[0].items)) {
+      obj = obj[0];
+    } else if (obj.length > 0 && obj[0] && obj[0].name) {
+      obj = { items: obj };
+    } else {
+      return null;
+    }
+  }
+
+  if (!obj || !Array.isArray(obj.items) || obj.items.length === 0) {
+    return null;
+  }
+
+  const normalizedItems = obj.items
+    .filter((it) => it && it.name)
+    .map((it) => ({
+      name: String(it.name).trim(),
+      quantity: Number(it.quantity) || 1,
+      unit: String(it.unit || "serving").trim(),
+      calories: Math.max(0, Math.round(Number(it.calories) || 0)),
+      protein: Math.max(0, Number((Number(it.protein) || 0).toFixed(1))),
+      carbs: Math.max(0, Number((Number(it.carbs) || 0).toFixed(1))),
+      fats: Math.max(0, Number((Number(it.fats) || 0).toFixed(1))),
+      isEstimate: false,
+    }));
+
+  if (normalizedItems.length === 0) return null;
+
+  const totals = normalizedItems.reduce(
+    (acc, it) => {
+      acc.calories += it.calories;
+      acc.protein = Number((acc.protein + it.protein).toFixed(1));
+      acc.carbs = Number((acc.carbs + it.carbs).toFixed(1));
+      acc.fats = Number((acc.fats + it.fats).toFixed(1));
+      return acc;
+    },
+    { calories: 0, protein: 0, carbs: 0, fats: 0 }
+  );
+
+  return {
+    mealSlot: requestedMealSlot || obj.mealSlot || inferMealSlot(promptText),
+    items: normalizedItems,
+    totals,
+    source: "gemini-ai",
+  };
+};
+
+/**
  * Perform HTTPS call to Gemini model endpoint
  */
 const requestGeminiModel = (modelName, payload, apiKey) => {
@@ -1024,7 +1104,7 @@ const requestGeminiModel = (modelName, payload, apiKey) => {
         "Content-Type": "application/json",
         "Content-Length": Buffer.byteLength(payload),
       },
-      timeout: 15000,
+      timeout: 10000,
     };
 
     const req = https.request(options, (res) => {
@@ -1036,11 +1116,11 @@ const requestGeminiModel = (modelName, payload, apiKey) => {
             const parsed = JSON.parse(data);
             const rawText = parsed.candidates?.[0]?.content?.parts?.[0]?.text;
             if (rawText) {
-              const result = JSON.parse(rawText);
+              const result = parseGeminiJsonText(rawText);
               return resolve(result);
             }
           }
-          reject(new Error(`Model ${modelName} returned status ${res.statusCode}: ${data.slice(0, 100)}`));
+          reject(new Error(`Model ${modelName} returned status ${res.statusCode}: ${data.slice(0, 120)}`));
         } catch (err) {
           reject(err);
         }
@@ -1050,7 +1130,7 @@ const requestGeminiModel = (modelName, payload, apiKey) => {
     req.on("error", reject);
     req.on("timeout", () => {
       req.destroy();
-      reject(new Error(`Model ${modelName} timed out after 15s`));
+      reject(new Error(`Model ${modelName} timed out after 10s`));
     });
 
     req.write(payload);
@@ -1070,11 +1150,11 @@ Analyze this meal logged by an athlete:
 "${promptText}"
 
 Follow these rules:
-1. Parse every food item with reasonable quantity and standard unit.
+1. Parse every food item with reasonable quantity and standard unit (Indian, homemade, street, restaurant, and international dishes supported).
 2. Standardize units to: "piece", "slice", "scoop", "bowl", "cup", "g", "ml", "tbsp", "serving".
-3. Calculate calories, protein (g), carbs (g), and fats (g). Ensure calories roughly match (protein*4 + carbs*4 + fats*9).
+3. Calculate realistic calories, protein (g), carbs (g), and fats (g). Ensure calories roughly match (protein*4 + carbs*4 + fats*9).
 4. Example: "25g soyachunks" -> name: "Soya Chunks", quantity: 25, unit: "g", calories: 86, protein: 13, carbs: 8, fats: 0.1.
-5. Return ONLY valid JSON matching this schema:
+5. Return ONLY a single valid JSON OBJECT (NOT an array) matching this exact schema:
 {
   "mealSlot": "Breakfast" | "Lunch" | "Snack" | "Dinner",
   "items": [
@@ -1104,20 +1184,23 @@ Follow these rules:
     },
   });
 
-  // Try available Gemini flash models in order
+  // Try fast, active Gemini Flash / Lite models in order
   const candidateModels = [
-    "gemini-3-flash-preview",
+    "gemini-3.1-flash-lite-preview",
+    "gemini-3.1-flash-lite",
     "gemini-flash-lite-latest",
+    "gemini-3-flash-preview",
+    "gemini-flash-latest",
   ];
 
   for (const model of candidateModels) {
     try {
-      const res = await requestGeminiModel(model, payload, apiKey);
-      if (res && Array.isArray(res.items) && res.items.length > 0) {
-        if (requestedMealSlot) res.mealSlot = requestedMealSlot;
-        res.source = "gemini-ai";
-        return res;
+      const rawRes = await requestGeminiModel(model, payload, apiKey);
+      const normalized = normalizeGeminiMealResponse(rawRes, requestedMealSlot, promptText);
+      if (normalized) {
+        return normalized;
       }
+      console.warn(`[AI Nutrition] Model ${model} returned unexpected structure`);
     } catch (modelErr) {
       console.warn(`[AI Nutrition] Model ${model} skipped:`, modelErr.message);
     }
@@ -1149,6 +1232,7 @@ const checkNutritionCache = async (normalizedText) => {
         })),
         totals: cached.totals,
         source: "cache",
+        cachedSource: cached.source || "unknown",
         cachedAt: cached.updatedAt,
       };
     }
@@ -1185,25 +1269,27 @@ const saveNutritionCache = async ({ normalizedText, mealSlot, items, totals, sou
 
 /**
  * Master AI Meal Parser:
- * 1. Checks MongoDB Deterministic Cache (returns in <5ms).
- * 2. If not cached, calls Gemini 2.0 / 1.5 Flash if key is present.
- * 3. Falls back seamlessly to offline 130+ verified item DB & smart heuristics.
- * 4. Saves newly resolved calculations to cache for instant subsequent calls.
+ * 1. Checks MongoDB Deterministic Cache (for Gemini-verified results, or offline results when no API key exists).
+ * 2. Calls Gemini AI (active Flash/Lite models) whenever GEMINI_API_KEY is configured and not yet cached by Gemini.
+ * 3. Falls back seamlessly to offline 130+ verified item DB & smart heuristics (never poisoning cache when GEMINI_API_KEY is set).
  */
 const parseMealWithAI = async (input, requestedMealSlot = null) => {
   const normalized = normalizeNutritionQuery(input);
+  const hasGeminiKey = Boolean(process.env.GEMINI_API_KEY?.trim());
 
   // 1. Check Deterministic Cache
+  // If GEMINI_API_KEY is configured, only serve cache hits that originally came from Gemini AI
+  // so stale offline/verified-db fallbacks never block Gemini AI.
   if (normalized) {
     const cachedResult = await checkNutritionCache(normalized);
-    if (cachedResult) {
+    if (cachedResult && (!hasGeminiKey || cachedResult.cachedSource === "gemini-ai")) {
       if (requestedMealSlot) cachedResult.mealSlot = requestedMealSlot;
       return cachedResult;
     }
   }
 
   // 2. Try Gemini AI if API key is configured
-  if (process.env.GEMINI_API_KEY) {
+  if (hasGeminiKey) {
     try {
       const geminiResult = await callGeminiNutrition(input, requestedMealSlot);
       if (geminiResult && geminiResult.items && geminiResult.items.length > 0) {
@@ -1217,15 +1303,16 @@ const parseMealWithAI = async (input, requestedMealSlot = null) => {
         return geminiResult;
       }
     } catch (err) {
-      // Fall through to offline parser
+      console.warn("[AI Nutrition] Gemini failed, falling back to offline parser:", err.message);
     }
   }
 
   // 3. High-fidelity Offline Parser
   const offlineResult = parseMealOffline(input, requestedMealSlot);
 
-  // Cache offline calculation for speed and consistency
-  if (normalized && offlineResult.items && offlineResult.items.length > 0) {
+  // Only cache offline calculation when running without a Gemini key,
+  // so transient Gemini errors never poison future queries.
+  if (!hasGeminiKey && normalized && offlineResult.items && offlineResult.items.length > 0) {
     saveNutritionCache({
       normalizedText: normalized,
       mealSlot: offlineResult.mealSlot,

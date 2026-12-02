@@ -465,9 +465,10 @@ Respond ONLY with the JSON object:`;
   });
 
   const models = [
-    "gemini-2.0-flash",
-    "gemini-1.5-flash",
-    "gemini-1.5-flash-8b",
+    "gemini-3.1-flash-lite-preview",
+    "gemini-3.1-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-3-flash-preview",
   ];
 
   for (const model of models) {
@@ -495,7 +496,14 @@ Respond ONLY with the JSON object:`;
                 const parsed = JSON.parse(data);
                 const rawText = parsed.candidates?.[0]?.content?.parts?.[0]?.text;
                 if (rawText) {
-                  return resolve(JSON.parse(rawText));
+                  const cleaned = String(rawText)
+                    .trim()
+                    .replace(/^```(?:json)?\s*/i, "")
+                    .replace(/```$/i, "")
+                    .trim();
+                  let jsonObj = JSON.parse(cleaned);
+                  if (Array.isArray(jsonObj)) jsonObj = jsonObj[0] || {};
+                  return resolve(jsonObj);
                 }
               }
               reject(new Error(`Model ${model} status ${res.statusCode}: ${data.slice(0, 120)}`));
