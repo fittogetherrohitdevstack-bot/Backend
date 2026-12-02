@@ -2523,11 +2523,37 @@ const getWorkoutAnalytics = asyncHandler(async (req, res) => {
     count,
   }));
 
-  // 3. Overall Totals
+  // 3. Overall Totals (60d summary + all-time totals)
   const totalWorkouts = completedSessions.length;
   const totalVolume = completedSessions.reduce((acc, s) => acc + (s.totalVolumeKg || 0), 0);
   const totalDuration = completedSessions.reduce((acc, s) => acc + (s.durationMinutes || 0), 0);
   const avgDuration = totalWorkouts > 0 ? Math.round(totalDuration / totalWorkouts) : 0;
+
+  const allCompletedSessions = await WorkoutSession.find({
+    userId: req.user._id,
+    status: "completed",
+  })
+    .select("totalVolumeKg durationMinutes exercises")
+    .lean();
+
+  let allTimeVolumeKg = 0;
+  let allTimeDurationMinutes = 0;
+  allCompletedSessions.forEach((s) => {
+    allTimeDurationMinutes += s.durationMinutes || 0;
+    if (s.totalVolumeKg && s.totalVolumeKg > 0) {
+      allTimeVolumeKg += s.totalVolumeKg;
+    } else if (Array.isArray(s.exercises)) {
+      let computedVol = 0;
+      s.exercises.forEach((ex) => {
+        (ex.sets || []).forEach((st) => {
+          if (st.completed !== false) {
+            computedVol += (Number(st.weight) || 0) * (Number(st.reps) || 0);
+          }
+        });
+      });
+      allTimeVolumeKg += Math.round(computedVol);
+    }
+  });
 
   return sendSuccess(res, {
     volumeTrend,
@@ -2537,6 +2563,11 @@ const getWorkoutAnalytics = asyncHandler(async (req, res) => {
       totalVolumeKg: totalVolume,
       totalDurationMinutes: totalDuration,
       avgDurationMinutes: avgDuration,
+    },
+    allTime: {
+      totalWorkouts: allCompletedSessions.length,
+      totalVolumeKg: Math.round(allTimeVolumeKg),
+      totalDurationMinutes: allTimeDurationMinutes,
     },
   });
 });
