@@ -6,6 +6,7 @@ const WorkoutSession = require("../Modals/WorkoutSession");
 const PersonalRecord = require("../Modals/PersonalRecord");
 const Exercise = require("../Modals/Exercise");
 const FeedEvent = require("../Modals/FeedEvent");
+const Group = require("../Modals/Group");
 const Membership = require("../Modals/Membership");
 const Notification = require("../Modals/Notification");
 const User = require("../Modals/User");
@@ -1416,6 +1417,375 @@ const getPreviousDayExercises = asyncHandler(async (req, res) => {
       exercisesCount: formattedExercises.length,
       exercises: formattedExercises,
     },
+  });
+});
+
+// @desc Get squad mates' today workout plans & active/completed sessions so user can copy into their session
+// @route GET /api/workouts/squad-today-plans
+const getSquadTodayWorkoutPlans = asyncHandler(async (req, res) => {
+  const { groupId } = req.query;
+  const fallbackTz = req.user.timezone || "Asia/Kolkata";
+
+  // 1. Find user's active memberships (optionally scoped to groupId)
+  const myMembershipFilter = { userId: req.user._id, status: "active" };
+  if (groupId && mongoose.Types.ObjectId.isValid(groupId)) {
+    myMembershipFilter.groupId = new mongoose.Types.ObjectId(groupId);
+  }
+
+  const myMemberships = await Membership.find(myMembershipFilter)
+    .populate("groupId", "name isActive")
+    .lean();
+
+  const validGroupMap = new Map();
+  myMemberships.forEach((m) => {
+    if (m.groupId && m.groupId.isActive !== false) {
+      validGroupMap.set(m.groupId._id.toString(), m.groupId.name || "Squad");
+    }
+  });
+
+  const groupIds = Array.from(validGroupMap.keys()).map(
+    (id) => new mongoose.Types.ObjectId(id)
+  );
+
+  if (groupIds.length === 0) {
+    return sendSuccess(res, {
+      hasSquad: false,
+      teammates: [],
+    });
+  }
+
+  // 2. Fetch all active teammates across those groups (excluding current user)
+  const mateMemberships = await Membership.find({
+    groupId: { $in: groupIds },
+    status: "active",
+    userId: { $ne: req.user._id },
+  })
+    .populate("userId", "name profileImage timezone")
+    .lean();
+
+  // Deduplicate teammates by userId
+  const mateMap = new Map();
+  mateMemberships.forEach((m) => {
+    const u = m.userId;
+    if (!u?._id) return;
+    const uId = u._id.toString();
+    const grpName = validGroupMap.get(m.groupId.toString()) || "Squad";
+    if (!mateMap.has(uId)) {
+      mateMap.set(uId, {
+        userId: u._id,
+        name: u.name || "Teammate",
+        profileImage: u.profileImage || "",
+        timezone: u.timezone || fallbackTz,
+        groupName: grpName,
+      });
+    }
+  });
+
+  const mates = Array.from(mateMap.values());
+  if (mates.length === 0) {
+    return sendSuccess(res, {
+      hasSquad: true,
+      teammates: [],
+    });
+  }
+
+  const mateIds = mates.map((m) => m.userId);
+  const mateDateMap = new Map();
+  const uniqueDatesSet = new Set();
+  mates.forEach((m) => {
+    const todayStr = getLocalDateString(new Date(), m.timezone);
+    mateDateMap.set(m.userId.toString(), {
+      todayStr,
+      dayOfWeek: getDayOfWeek(todayStr),
+    });
+    uniqueDatesSet.add(todayStr);
+  });
+
+  // 3. Fetch teammates' active WorkoutPlans and today's WorkoutSessions in parallel
+  const [plans, sessions] = await Promise.all([
+    WorkoutPlan.find({
+      userId: { $in: mateIds },
+      isActive: true,
+    })
+      .sort({ updatedAt: -1 })
+      .lean(),
+    WorkoutSession.find({
+      userId: { $in: mateIds },
+      date: { $in: Array.from(uniqueDatesSet) },
+      status: { $in: ["in_progress", "completed", "planned", "rest"] },
+    })
+      .sort({ updatedAt: -1, createdAt: -1 })
+      .lean(),
+  ]);
+
+  const planByUser = new Map();
+  plans.forEach((p) => {
+    const key = p.userId.toString();
+    if (!planByUser.has(key)) planByUser.set(key, p);
+  });
+
+  // Prefer sessions that actually have exercises, or in_progress/completed over planned
+  const statusPriority = { in_progress: 4, completed: 3, planned: 2, rest: 1 };
+  const sessionByUser = new Map();
+  sessions.forEach((s) => {
+    const key = s.userId.toString();
+    const mateDate = mateDateMap.get(key)?.todayStr;
+    if (s.date !== mateDate) return;
+
+    const existing = sessionByUser.get(key);
+    const hasEx = (s.exercises?.length || 0) > 0;
+    const existingHasEx = (existing?.exercises?.length || 0) > 0;
+    const prio = (statusPriority[s.status] || 0) + (hasEx ? 10 : 0);
+    const existingPrio = existing
+      ? (statusPriority[existing.status] || 0) + (existingHasEx ? 10 : 0)
+      : -1;
+
+    if (!existing || prio > existingPrio) {
+      sessionByUser.set(key, s);
+    }
+  });
+
+  // Helper to hydrate exercise with catalog media + requester's OWN previous performance/PRs
+  const exerciseHydrationCache = new Map();
+  const hydrateExerciseForRequester = async (rawEx, fromSession = false) => {
+    const exName = (rawEx.name || "").trim() || "Exercise";
+    const cacheKey = `${rawEx.exerciseId ? rawEx.exerciseId.toString() : ""}_${exName.toLowerCase()}`;
+
+    let cached = exerciseHydrationCache.get(cacheKey);
+    if (!cached) {
+      const { exerciseDoc, queryNames, matchConditions } = await resolveExerciseAndAliases(
+        rawEx.exerciseId || exName
+      );
+
+      // Look up requester's own latest completed session & PR for this exercise
+      let latestUserSession = null;
+      if (matchConditions.length > 0) {
+        latestUserSession = await WorkoutSession.findOne({
+          userId: req.user._id,
+          status: "completed",
+          $or: matchConditions,
+        })
+          .sort({ date: -1, endTime: -1, createdAt: -1 })
+          .lean();
+      }
+
+      const canonicalName = exerciseDoc?.name || exName;
+      const pr = await PersonalRecord.findOne({
+        userId: req.user._id,
+        $or: [
+          ...(exerciseDoc?._id ? [{ exerciseId: exerciseDoc._id }] : []),
+          {
+            exerciseName: new RegExp(
+              `^${canonicalName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`,
+              "i"
+            ),
+          },
+        ],
+      }).lean();
+
+      let previousPerformance = null;
+      if (latestUserSession) {
+        const foundPrevEx = (latestUserSession.exercises || []).find((e) => {
+          if (
+            exerciseDoc?._id &&
+            e.exerciseId &&
+            e.exerciseId.toString() === exerciseDoc._id.toString()
+          ) {
+            return true;
+          }
+          const eName = (e.name || "").toLowerCase().trim();
+          return queryNames.some((qn) => qn.toLowerCase().trim() === eName);
+        });
+        const completedSets = (foundPrevEx?.sets || []).filter(
+          (s) => s.completed !== false
+        );
+        if (completedSets.length > 0) {
+          previousPerformance = {
+            lastDate: latestUserSession.date,
+            workoutName: latestUserSession.workoutName || "Workout",
+            sessionId: latestUserSession._id,
+            sets: completedSets.map((s) => ({
+              setNumber: s.setNumber,
+              weight: s.weight || 0,
+              reps: s.reps || 0,
+            })),
+            bestWeight: Math.max(0, ...completedSets.map((s) => s.weight || 0)),
+            bestReps: Math.max(0, ...completedSets.map((s) => s.reps || 0)),
+            totalVolumeKg: Math.round(
+              completedSets.reduce((sum, s) => sum + (s.weight || 0) * (s.reps || 0), 0)
+            ),
+          };
+        }
+      }
+
+      cached = { exerciseDoc, pr, previousPerformance };
+      exerciseHydrationCache.set(cacheKey, cached);
+    }
+
+    const { exerciseDoc, pr, previousPerformance } = cached;
+    const prevSets = previousPerformance?.sets || [];
+
+    // Build clean uncompleted sets using teammate's set count / reps template & requester's previous weight if any
+    let cleanSets = [];
+    if (fromSession && Array.isArray(rawEx.sets) && rawEx.sets.length > 0) {
+      cleanSets = rawEx.sets.map((s, idx) => {
+        const userPrev = prevSets[idx];
+        const prevW = userPrev?.weight ?? pr?.bestWeight ?? 0;
+        const prevR = userPrev?.reps ?? pr?.bestReps ?? 0;
+        return {
+          setNumber: idx + 1,
+          reps: Number(s.reps) || Number(rawEx.targetReps) || 10,
+          weight: userPrev?.weight || 0,
+          completed: false,
+          previousWeight: prevW,
+          previousReps: prevR,
+          rpe: s.rpe || 8,
+          isPR: false,
+          notes: "",
+        };
+      });
+    } else {
+      const targetSets = Math.max(1, Number(rawEx.targetSets) || 3);
+      const targetReps = Math.max(1, Number(rawEx.targetReps) || 10);
+      for (let i = 0; i < targetSets; i++) {
+        const userPrev = prevSets[i];
+        const prevW = userPrev?.weight ?? pr?.bestWeight ?? 0;
+        const prevR = userPrev?.reps ?? pr?.bestReps ?? 0;
+        cleanSets.push({
+          setNumber: i + 1,
+          reps: targetReps,
+          weight: userPrev?.weight || 0,
+          completed: false,
+          previousWeight: prevW,
+          previousReps: prevR,
+          rpe: 8,
+          isPR: false,
+          notes: "",
+        });
+      }
+    }
+
+    const videoUrl = rawEx.videoUrl || exerciseDoc?.videoUrl || "";
+    const gifUrl = rawEx.gifUrl || exerciseDoc?.gifUrl || "";
+
+    return {
+      exerciseId: rawEx.exerciseId || exerciseDoc?._id || null,
+      name: exerciseDoc?.name || exName,
+      primaryMuscle: rawEx.primaryMuscle || exerciseDoc?.primaryMuscle || "Full Body",
+      videoUrl,
+      videoUrlFemale: rawEx.videoUrlFemale || exerciseDoc?.videoUrlFemale || "",
+      gifUrl,
+      thumbnailUrl: rawEx.thumbnailUrl || exerciseDoc?.thumbnailUrl || "",
+      images:
+        rawEx.images && rawEx.images.length > 0
+          ? rawEx.images
+          : exerciseDoc?.images || [],
+      mediaType:
+        rawEx.mediaType ||
+        exerciseDoc?.mediaType ||
+        (videoUrl ? "video" : gifUrl ? "gif" : "text_only"),
+      instructions:
+        rawEx.instructions && rawEx.instructions.length > 0
+          ? rawEx.instructions
+          : exerciseDoc?.instructions || [],
+      equipment: rawEx.equipment || exerciseDoc?.equipment || "",
+      difficulty: rawEx.difficulty || exerciseDoc?.difficulty || "",
+      category: rawEx.category || exerciseDoc?.category || "",
+      notes: rawEx.notes || "",
+      targetSets: cleanSets.length,
+      targetReps: cleanSets[0]?.reps || 10,
+      sets: cleanSets,
+      previousPerformance,
+    };
+  };
+
+  // 4. Assemble each teammate's today's plan payload
+  const teammates = [];
+  for (const mate of mates) {
+    const uIdStr = mate.userId.toString();
+    const { todayStr, dayOfWeek } = mateDateMap.get(uIdStr);
+    const activePlan = planByUser.get(uIdStr) || null;
+    const todaySession = sessionByUser.get(uIdStr) || null;
+    const scheduledDay = activePlan?.schedule?.find((s) => s.dayOfWeek === dayOfWeek) || null;
+
+    let status = "none";
+    let source = "none";
+    let workoutName = "";
+    let planName = activePlan?.name || "";
+    let targetMuscles = [];
+    let hydratedExercises = [];
+
+    if (todaySession && Array.isArray(todaySession.exercises) && todaySession.exercises.length > 0) {
+      source = todaySession.status === "in_progress" ? "live_session" : "completed_session";
+      status = todaySession.status;
+      workoutName =
+        todaySession.workoutName ||
+        scheduledDay?.workoutName ||
+        scheduledDay?.dayName ||
+        "Today's Workout";
+      targetMuscles =
+        todaySession.targetMuscles?.length > 0
+          ? todaySession.targetMuscles
+          : scheduledDay?.targetMuscles || [];
+
+      for (const ex of todaySession.exercises) {
+        hydratedExercises.push(await hydrateExerciseForRequester(ex, true));
+      }
+    } else if (scheduledDay && !scheduledDay.isRestDay && (scheduledDay.exercises?.length || 0) > 0) {
+      source = "active_plan";
+      status = todaySession?.status || "planned";
+      workoutName =
+        scheduledDay.workoutName ||
+        scheduledDay.dayName ||
+        activePlan?.name ||
+        "Scheduled Workout";
+      targetMuscles = scheduledDay.targetMuscles || [];
+
+      for (const ex of scheduledDay.exercises) {
+        hydratedExercises.push(await hydrateExerciseForRequester(ex, false));
+      }
+    } else if (scheduledDay?.isRestDay || todaySession?.status === "rest") {
+      source = "rest";
+      status = "rest";
+      workoutName = scheduledDay?.workoutName || "Rest & Recovery Day";
+      targetMuscles = [];
+    }
+
+    // Collect distinct primaryMuscles if targetMuscles was empty
+    if (targetMuscles.length === 0 && hydratedExercises.length > 0) {
+      const mSet = new Set(
+        hydratedExercises.map((e) => e.primaryMuscle).filter(Boolean)
+      );
+      targetMuscles = Array.from(mSet);
+    }
+
+    teammates.push({
+      userId: mate.userId,
+      name: mate.name,
+      profileImage: mate.profileImage,
+      groupName: mate.groupName,
+      date: todayStr,
+      status,
+      source,
+      planName,
+      workoutName,
+      targetMuscles,
+      exercisesCount: hydratedExercises.length,
+      exercises: hydratedExercises,
+    });
+  }
+
+  // Sort: mates with copyable exercises first, then rest days, then empty
+  teammates.sort((a, b) => {
+    const scoreA = a.exercisesCount > 0 ? 2 : a.status === "rest" ? 1 : 0;
+    const scoreB = b.exercisesCount > 0 ? 2 : b.status === "rest" ? 1 : 0;
+    if (scoreB !== scoreA) return scoreB - scoreA;
+    return (a.name || "").localeCompare(b.name || "");
+  });
+
+  return sendSuccess(res, {
+    hasSquad: true,
+    teammates,
   });
 });
 
@@ -3068,6 +3438,7 @@ module.exports = {
   getWorkoutDashboard,
   getTodayWorkout,
   getPreviousDayExercises,
+  getSquadTodayWorkoutPlans,
   // Live Sessions
   getActiveSession,
   startWorkoutSession,
