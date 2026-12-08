@@ -7,6 +7,12 @@ const setLogSchema = new mongoose.Schema(
     weight: { type: Number, default: 0 }, // kg
     completed: { type: Boolean, default: false },
     rpe: { type: Number, min: 1, max: 10 },
+    // Per-set Reps in Reserve (0..4, 5 = 5+, null = Not recorded for backward compat)
+    rir: { type: Number, min: 0, max: 5, default: null },
+    // Optional assisted reps completed with partner/spotter (null = Not recorded)
+    assistedReps: { type: Number, min: 0, default: null },
+    // Differentiates warm-up sets from working sets for progressive overload
+    setType: { type: String, enum: ["working", "warmup"], default: "working" },
     notes: { type: String, default: "" },
     previousWeight: { type: Number, default: 0 },
     previousReps: { type: Number, default: 0 },
@@ -25,6 +31,9 @@ const previousPerformanceSchema = new mongoose.Schema(
         setNumber: Number,
         weight: Number,
         reps: Number,
+        rir: { type: Number, default: null },
+        assistedReps: { type: Number, default: null },
+        setType: { type: String, default: "working" },
         _id: false,
       },
     ],
@@ -152,6 +161,26 @@ const workoutSessionSchema = new mongoose.Schema(
       type: String,
       enum: ["public", "squad", "private"],
       default: "squad",
+    },
+    // Squad collaborative logging audit metadata (null/omitted on personal sessions)
+    submittedByUserId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+    submissionId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "SquadWorkoutSubmission",
+      default: null,
+    },
+    squadGroupId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Group",
+      default: null,
+    },
+    approvedAt: {
+      type: Date,
+      default: null,
     },
   },
   {

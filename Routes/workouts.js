@@ -13,6 +13,10 @@ router.get("/exercises/filters", workoutController.getExerciseFilters);
 router.post("/exercises/custom", workoutController.createCustomExercise);
 router.get("/exercises/:identifier/previous-performance", workoutController.getExercisePreviousPerformance);
 router.get("/exercises/:identifier/history", workoutController.getExerciseHistory);
+router.get("/progression-rule/:identifier", workoutController.getExerciseProgressionRule);
+router.put("/progression-rule/:identifier", workoutController.upsertExerciseProgressionRule);
+router.get("/intentions", workoutController.getProgressionIntentions);
+router.post("/intentions/:id/resolve", workoutController.resolveProgressionIntention);
 router.get("/exercises/:idOrSlug", workoutController.getExerciseById);
 router.post("/exercises/:id/favorite", workoutController.toggleFavoriteExercise);
 

@@ -10,6 +10,8 @@ const Group = require("../Modals/Group");
 const Membership = require("../Modals/Membership");
 const Notification = require("../Modals/Notification");
 const User = require("../Modals/User");
+const ProgressionIntention = require("../Modals/ProgressionIntention");
+const ExerciseProgressionRule = require("../Modals/ExerciseProgressionRule");
 const asyncHandler = require("../Utils/asyncHandler");
 const { sendSuccess, sendError } = require("../Utils/apiResponse");
 const {
@@ -22,6 +24,17 @@ const {
 const { POINTS_RULES, syncDailyHabitPoints } = require("../Utils/gamification");
 const { recalculateUserStreak } = require("../Utils/streakService");
 const { dispatchSocialActivityNotification } = require("../services/notificationService");
+const {
+  DEFAULT_PROGRESSION_RULE,
+  normalizeExerciseKey,
+  validateAndSanitizeExercisesPayload,
+  computeUnassistedReps,
+  evaluateDoubleProgression,
+} = require("../Utils/progressionEngine");
+const {
+  finalizeCompletedWorkoutSession,
+  hydrateSessionProgressionMeta,
+} = require("../services/workoutCommitService");
 const EXERCISE_SEED_DATA = require("../seed/exerciseSeedData");
 const WORKOUT_TEMPLATES = require("../seed/workoutTemplatesData");
 
@@ -538,9 +551,23 @@ const getExercisePreviousPerformance = asyncHandler(async (req, res) => {
   const bestReps = completedSets.length > 0 ? Math.max(...completedSets.map((s) => s.reps || 0)) : 0;
   const totalVolumeKg = completedSets.reduce((sum, s) => sum + (s.weight || 0) * (s.reps || 0), 0);
 
+  const exKey = normalizeExerciseKey(canonicalName, exerciseDoc?._id);
+  const [customRule, pendingIntention] = await Promise.all([
+    ExerciseProgressionRule.findOne({ userId: req.user._id, exerciseKey: exKey }).lean(),
+    ProgressionIntention.findOne({ userId: req.user._id, exerciseKey: exKey, status: "pending" })
+      .sort({ createdAt: -1 })
+      .lean(),
+  ]);
+  const effectiveRule = customRule || DEFAULT_PROGRESSION_RULE;
+  const progression = evaluateDoubleProgression({
+    previousSets: completedSets,
+    currentSets: [],
+    rule: effectiveRule,
+  });
+
   // Progressive overload assistance suggestion
-  let suggestion = "";
-  if (completedSets.length > 0) {
+  let suggestion = progression?.recommendation || "";
+  if (!suggestion && completedSets.length > 0) {
     const topSet = completedSets.reduce(
       (best, s) =>
         (s.weight || 0) > (best.weight || 0)
@@ -551,7 +578,7 @@ const getExercisePreviousPerformance = asyncHandler(async (req, res) => {
       completedSets[0]
     );
     suggestion = `You previously completed ${topSet.weight || 0} kg × ${topSet.reps || 0}. Try matching this performance or adding 1 rep!`;
-  } else {
+  } else if (!suggestion) {
     suggestion = "Maintain consistent form and track your sets today.";
   }
 
@@ -578,6 +605,10 @@ const getExercisePreviousPerformance = asyncHandler(async (req, res) => {
         weight: s.weight || 0,
         reps: s.reps || 0,
         rpe: s.rpe || null,
+        rir: s.rir !== undefined ? s.rir : null,
+        assistedReps: s.assistedReps !== undefined ? s.assistedReps : null,
+        setType: s.setType || "working",
+        unassistedReps: computeUnassistedReps(s),
         isPR: Boolean(s.isPR),
       })),
       totalVolumeKg: Math.round(totalVolumeKg),
@@ -592,6 +623,15 @@ const getExercisePreviousPerformance = asyncHandler(async (req, res) => {
           achievedAt: pr.achievedAt,
         }
       : null,
+    progressionRule: {
+      minReps: effectiveRule.minReps,
+      maxReps: effectiveRule.maxReps,
+      incrementKg: effectiveRule.incrementKg,
+      targetRirMin: effectiveRule.targetRirMin,
+      isCustom: Boolean(customRule),
+    },
+    pendingIntention: pendingIntention || null,
+    progression,
     suggestion,
   });
 });
@@ -641,7 +681,7 @@ const getExerciseHistory = asyncHandler(async (req, res) => {
         0
       );
       const estimated1RM = completedSets.reduce(
-        (max, set) => Math.max(max, calculateEstimated1RM(set.weight || 0, set.reps || 0)),
+        (max, set) => Math.max(max, calculateEstimated1RM(set.weight || 0, computeUnassistedReps(set))),
         0
       );
 
@@ -654,6 +694,10 @@ const getExerciseHistory = asyncHandler(async (req, res) => {
           weight: set.weight || 0,
           reps: set.reps || 0,
           rpe: set.rpe || null,
+          rir: set.rir !== undefined ? set.rir : null,
+          assistedReps: set.assistedReps !== undefined ? set.assistedReps : null,
+          setType: set.setType || "working",
+          unassistedReps: computeUnassistedReps(set),
           isPR: Boolean(set.isPR),
         })),
         totalVolumeKg: Math.round(totalVolume),
@@ -665,13 +709,28 @@ const getExerciseHistory = asyncHandler(async (req, res) => {
     .filter(Boolean);
 
   const canonicalName = exerciseDoc?.name || decodeURIComponent(identifier).trim();
-  const pr = await PersonalRecord.findOne({
-    userId: req.user._id,
-    $or: [
-      ...(exerciseDoc?._id ? [{ exerciseId: exerciseDoc._id }] : []),
-      { exerciseName: new RegExp(`^${canonicalName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") },
-    ],
-  }).lean();
+  const exKey = normalizeExerciseKey(canonicalName, exerciseDoc?._id);
+  const [pr, customRule, pendingIntention] = await Promise.all([
+    PersonalRecord.findOne({
+      userId: req.user._id,
+      $or: [
+        ...(exerciseDoc?._id ? [{ exerciseId: exerciseDoc._id }] : []),
+        { exerciseName: new RegExp(`^${canonicalName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") },
+      ],
+    }).lean(),
+    ExerciseProgressionRule.findOne({ userId: req.user._id, exerciseKey: exKey }).lean(),
+    ProgressionIntention.findOne({ userId: req.user._id, exerciseKey: exKey, status: "pending" })
+      .sort({ createdAt: -1 })
+      .lean(),
+  ]);
+  const effectiveRule = customRule || DEFAULT_PROGRESSION_RULE;
+  const latestSets = history[0]?.sets || [];
+  const prevSets = history[1]?.sets || [];
+  const progression = evaluateDoubleProgression({
+    previousSets: prevSets,
+    currentSets: latestSets,
+    rule: effectiveRule,
+  });
 
   return sendSuccess(res, {
     exerciseName: canonicalName,
@@ -694,6 +753,15 @@ const getExerciseHistory = asyncHandler(async (req, res) => {
           achievedAt: pr.achievedAt,
         }
       : null,
+    progressionRule: {
+      minReps: effectiveRule.minReps,
+      maxReps: effectiveRule.maxReps,
+      incrementKg: effectiveRule.incrementKg,
+      targetRirMin: effectiveRule.targetRirMin,
+      isCustom: Boolean(customRule),
+    },
+    pendingIntention: pendingIntention || null,
+    progression,
   });
 });
 
@@ -1797,11 +1865,17 @@ const getActiveSession = asyncHandler(async (req, res) => {
     status: "in_progress",
   }).sort({ createdAt: -1 });
 
+  let exerciseMeta = {};
   if (session) {
     session = await hydrateSessionExercisesMedia(session);
+    exerciseMeta = await hydrateSessionProgressionMeta(req.user._id, session.exercises);
   }
 
-  return sendSuccess(res, { session: session || null, hasActive: !!session });
+  return sendSuccess(res, {
+    session: session || null,
+    exerciseMeta,
+    hasActive: !!session,
+  });
 });
 
 // @desc Start a workout session
@@ -1825,9 +1899,13 @@ const startWorkoutSession = asyncHandler(async (req, res) => {
 
   if (existingActive) {
     const hydrated = await hydrateSessionExercisesMedia(existingActive);
+    const exerciseMeta = await hydrateSessionProgressionMeta(
+      req.user._id,
+      hydrated?.exercises || []
+    );
     return sendSuccess(
       res,
-      { session: hydrated, resumed: true },
+      { session: hydrated, exerciseMeta, resumed: true },
       "Resumed existing in-progress session"
     );
   }
@@ -1846,6 +1924,12 @@ const startWorkoutSession = asyncHandler(async (req, res) => {
           previousWeight: Number(s.previousWeight) || Number(s.weight) || 0,
           previousReps: Number(s.previousReps) || Number(s.reps) || 0,
           rpe: s.rpe || 8,
+          rir: s.rir !== undefined && s.rir !== null ? Number(s.rir) : null,
+          assistedReps:
+            s.assistedReps !== undefined && s.assistedReps !== null
+              ? Number(s.assistedReps)
+              : null,
+          setType: s.setType === "warmup" ? "warmup" : "working",
           notes: s.notes || "",
         }));
       } else {
@@ -1861,6 +1945,9 @@ const startWorkoutSession = asyncHandler(async (req, res) => {
             previousWeight: targetWeight,
             previousReps: targetReps,
             rpe: 8,
+            rir: null,
+            assistedReps: null,
+            setType: "working",
             notes: "",
           });
         }
@@ -1950,6 +2037,9 @@ const startWorkoutSession = asyncHandler(async (req, res) => {
               setNumber: s.setNumber,
               weight: s.weight || 0,
               reps: s.reps || 0,
+              rir: s.rir !== undefined ? s.rir : null,
+              assistedReps: s.assistedReps !== undefined ? s.assistedReps : null,
+              setType: s.setType || "working",
             })),
             bestWeight: Math.max(0, ...completedSets.map((s) => s.weight || 0)),
             bestReps: Math.max(0, ...completedSets.map((s) => s.reps || 0)),
@@ -1998,7 +2088,17 @@ const startWorkoutSession = asyncHandler(async (req, res) => {
     caloriesBurned: 0,
   });
 
-  return sendSuccess(res, { session, resumed: false }, "Workout session started", 201);
+  const exerciseMeta = await hydrateSessionProgressionMeta(
+    req.user._id,
+    session.exercises
+  );
+
+  return sendSuccess(
+    res,
+    { session, exerciseMeta, resumed: false },
+    "Workout session started",
+    201
+  );
 });
 
 // @desc Live autosave for workout tracker (prevents progress loss)
@@ -2020,13 +2120,18 @@ const updateLiveSession = asyncHandler(async (req, res) => {
   const { exercises, durationSeconds, notes, workoutName } = req.body;
 
   if (exercises !== undefined && Array.isArray(exercises)) {
+    const exValidation = validateAndSanitizeExercisesPayload(exercises);
+    if (!exValidation.valid) {
+      return sendError(res, exValidation.errors[0] || "Invalid set values.", 400);
+    }
+
     const existingMap = new Map();
     (session.exercises || []).forEach((ex) => {
       existingMap.set(ex.name?.toLowerCase().trim(), ex);
       if (ex.exerciseId) existingMap.set(ex.exerciseId.toString(), ex);
     });
 
-    session.exercises = exercises.map((newEx) => {
+    session.exercises = exValidation.exercises.map((newEx) => {
       const match =
         existingMap.get(newEx.exerciseId?.toString()) ||
         existingMap.get(newEx.name?.toLowerCase().trim());
@@ -2054,7 +2159,11 @@ const updateLiveSession = asyncHandler(async (req, res) => {
   if (workoutName !== undefined) session.workoutName = workoutName;
 
   await session.save();
-  return sendSuccess(res, { session }, "Session progress saved");
+  const exerciseMeta = await hydrateSessionProgressionMeta(
+    req.user._id,
+    session.exercises
+  );
+  return sendSuccess(res, { session, exerciseMeta }, "Session progress saved");
 });
 
 // @desc Finish and finalize a workout session with automatic PR detection & rewards
@@ -2073,9 +2182,22 @@ const finishWorkoutSession = asyncHandler(async (req, res) => {
     return sendError(res, "Session not found or unauthorized", 404);
   }
 
-  const { exercises, durationSeconds, notes, rpe, visibility } = req.body;
+  const {
+    exercises,
+    durationSeconds,
+    notes,
+    rpe,
+    visibility,
+    plannedWeightChanges,
+  } = req.body;
 
-  if (exercises) session.exercises = exercises;
+  if (exercises !== undefined) {
+    const exValidation = validateAndSanitizeExercisesPayload(exercises);
+    if (!exValidation.valid) {
+      return sendError(res, exValidation.errors[0] || "Invalid set values.", 400);
+    }
+    session.exercises = exValidation.exercises;
+  }
   if (notes !== undefined) session.notes = notes;
   if (rpe !== undefined) session.rpe = rpe;
   if (visibility !== undefined) session.visibility = visibility;
@@ -2092,178 +2214,25 @@ const finishWorkoutSession = asyncHandler(async (req, res) => {
   session.endTime = new Date();
   session.status = "completed";
 
-  // Calculate volume, total reps, and target muscles
-  let totalVolumeKg = 0;
-  let totalReps = 0;
-  const trainedMusclesSet = new Set(session.targetMuscles || []);
-
-  const newPersonalRecords = [];
-
-  for (const ex of session.exercises || []) {
-    if (ex.primaryMuscle) trainedMusclesSet.add(ex.primaryMuscle);
-
-    // Look up exercise definition to ensure primaryMuscle is populated
-    let exerciseDoc = null;
-    if (!ex.primaryMuscle) {
-      exerciseDoc = await Exercise.findOne({ name: ex.name }).lean();
-      if (exerciseDoc?.primaryMuscle) {
-        ex.primaryMuscle = exerciseDoc.primaryMuscle;
-        trainedMusclesSet.add(exerciseDoc.primaryMuscle);
-      }
-    }
-
-    for (const set of ex.sets || []) {
-      if (!set.completed) continue;
-
-      const weight = Number(set.weight) || 0;
-      const reps = Number(set.reps) || 0;
-      const volume = weight * reps;
-      const estimated1RM = calculateEstimated1RM(weight, reps);
-
-      totalVolumeKg += volume;
-      totalReps += reps;
-
-      // PR detection only applies if weight > 0 and reps > 0
-      if (weight > 0 && reps > 0) {
-        let pr = await PersonalRecord.findOne({
-          userId: req.user._id,
-          exerciseName: ex.name.trim(),
-        });
-
-        if (!pr) {
-          // First time logging this exercise -> New PR!
-          pr = await PersonalRecord.create({
-            userId: req.user._id,
-            exerciseId: ex.exerciseId || exerciseDoc?._id || null,
-            exerciseName: ex.name.trim(),
-            primaryMuscle: ex.primaryMuscle || "",
-            bestWeight: weight,
-            bestReps: reps,
-            bestVolume: volume,
-            estimatedOneRepMax: estimated1RM,
-            achievedAt: new Date(),
-            sessionId: session._id,
-            history: [
-              {
-                weight,
-                reps,
-                estimated1RM,
-                volume,
-                achievedAt: new Date(),
-                sessionId: session._id,
-              },
-            ],
-          });
-          set.isPR = true;
-          const existingIdx = newPersonalRecords.findIndex((p) => p.exerciseName === ex.name.trim());
-          const firstPr = {
-            exerciseName: ex.name.trim(),
-            metric: "First Record",
-            bestWeight: weight,
-            bestReps: reps,
-            estimatedOneRepMax: estimated1RM,
-          };
-          if (existingIdx >= 0) {
-            newPersonalRecords[existingIdx] = firstPr;
-          } else {
-            newPersonalRecords.push(firstPr);
-          }
-        } else {
-          let broken = false;
-          let metric = "";
-
-          if (weight > pr.bestWeight) {
-            pr.bestWeight = weight;
-            metric = "Max Weight";
-            broken = true;
-          }
-          if (reps > pr.bestReps && weight >= pr.bestWeight * 0.9) {
-            pr.bestReps = reps;
-            metric = metric ? `${metric} & Reps` : "Max Reps";
-            broken = true;
-          }
-          if (estimated1RM > (pr.estimatedOneRepMax || 0)) {
-            pr.estimatedOneRepMax = estimated1RM;
-            metric = metric ? `${metric} & 1RM` : "Estimated 1RM";
-            broken = true;
-          }
-          if (volume > pr.bestVolume) {
-            pr.bestVolume = volume;
-          }
-
-          if (broken) {
-            pr.achievedAt = new Date();
-            pr.sessionId = session._id;
-            pr.history.push({
-              weight,
-              reps,
-              estimated1RM,
-              volume,
-              achievedAt: new Date(),
-              sessionId: session._id,
-            });
-            await pr.save();
-            set.isPR = true;
-
-            const existingIdx = newPersonalRecords.findIndex((p) => p.exerciseName === ex.name.trim());
-            const updatedPr = {
-              exerciseName: ex.name.trim(),
-              metric,
-              bestWeight: weight,
-              bestReps: reps,
-              estimatedOneRepMax: estimated1RM,
-            };
-            if (existingIdx >= 0) {
-              newPersonalRecords[existingIdx] = updatedPr;
-            } else {
-              newPersonalRecords.push(updatedPr);
-            }
-          }
-        }
-      }
-    }
-  }
-
-  session.totalVolumeKg = Math.round(totalVolumeKg);
-  session.totalReps = totalReps;
-  session.targetMuscles = Array.from(trainedMusclesSet);
-  session.caloriesBurned = calculateEstimatedCalories(
-    session.durationMinutes,
-    session.totalVolumeKg
-  );
-
-  await session.save();
-
-  // Create In-App Notification if PRs were broken
-  if (newPersonalRecords.length > 0) {
-    const prNames = newPersonalRecords.map((p) => p.exerciseName).join(", ");
-    await Notification.create({
-      userId: req.user._id,
-      type: "personal_record",
-      category: "achievement",
-      title: "🏆 New Personal Record!",
-      body: `You set a new PR in ${prNames}! Keep breaking boundaries.`,
-      url: "/workouts",
-      activityId: session._id.toString(),
-      data: { newPersonalRecords },
-    }).catch(() => {});
-  }
-
-  // Award points, calculate streak, and notify squad
-  await syncWorkoutPointsAndNotify(req.user, session.date, session);
+  const commitResult = await finalizeCompletedWorkoutSession({
+    user: req.user,
+    session,
+    plannedWeightChanges: Array.isArray(plannedWeightChanges) ? plannedWeightChanges : [],
+  });
 
   return sendSuccess(
     res,
     {
-      session,
+      session: commitResult.session,
+      createdIntentions: commitResult.createdIntentions,
       summary: {
-        durationMinutes: session.durationMinutes,
-        durationSeconds: session.durationSeconds,
-        totalVolumeKg: session.totalVolumeKg,
-        totalReps: session.totalReps,
-        caloriesBurned: session.caloriesBurned,
-        targetMuscles: session.targetMuscles,
-        newPersonalRecords,
+        durationMinutes: commitResult.session.durationMinutes,
+        durationSeconds: commitResult.session.durationSeconds,
+        totalVolumeKg: commitResult.session.totalVolumeKg,
+        totalReps: commitResult.session.totalReps,
+        caloriesBurned: commitResult.session.caloriesBurned,
+        targetMuscles: commitResult.session.targetMuscles,
+        newPersonalRecords: commitResult.newPersonalRecords,
       },
     },
     "Workout completed! Great effort!"
@@ -2414,6 +2383,7 @@ const getWorkoutHistory = asyncHandler(async (req, res) => {
   const total = await WorkoutSession.countDocuments(query);
   const sessions = await WorkoutSession.find(query)
     .populate("workoutPlanId", "name")
+    .populate("submittedByUserId", "name profileImage")
     .sort({ date: -1, createdAt: -1 })
     .skip(skip)
     .limit(Number(limit))
@@ -2473,7 +2443,9 @@ const getWorkoutSessionById = asyncHandler(async (req, res) => {
   const session = await WorkoutSession.findOne({
     _id: req.params.id,
     userId: req.user._id,
-  }).lean();
+  })
+    .populate("submittedByUserId", "name profileImage")
+    .lean();
 
   if (!session) {
     return sendError(res, "Workout session not found", 404);
@@ -3303,12 +3275,17 @@ const updateCompletedWorkoutSession = asyncHandler(async (req, res) => {
   }
 
   if (Array.isArray(exercises)) {
+    const exValidation = validateAndSanitizeExercisesPayload(exercises);
+    if (!exValidation.valid) {
+      return sendError(res, exValidation.errors[0] || "Invalid set values.", 400);
+    }
+
     // Sanitize exercises and recompute totals
     let totalVolumeKg = 0;
     let totalReps = 0;
     const trainedMusclesSet = new Set();
 
-    const sanitizedExercises = exercises.map((ex) => {
+    const sanitizedExercises = exValidation.exercises.map((ex) => {
       const exName = (ex.name || "").trim() || "Exercise";
       const primaryMuscle = ex.primaryMuscle || "Full Body";
       trainedMusclesSet.add(primaryMuscle);
@@ -3328,7 +3305,13 @@ const updateCompletedWorkoutSession = asyncHandler(async (req, res) => {
           weight,
           reps,
           completed,
-          rpe: Number(s.rpe) || null,
+          rpe: s.rpe !== undefined && s.rpe !== null ? Number(s.rpe) : null,
+          rir: s.rir !== undefined && s.rir !== null ? Number(s.rir) : null,
+          assistedReps:
+            s.assistedReps !== undefined && s.assistedReps !== null
+              ? Number(s.assistedReps)
+              : null,
+          setType: s.setType === "warmup" ? "warmup" : "working",
           notes: s.notes || "",
           previousWeight: Number(s.previousWeight) || 0,
           previousReps: Number(s.previousReps) || 0,
@@ -3447,6 +3430,158 @@ const updateWorkoutSession = asyncHandler(async (req, res) => {
   return sendSuccess(res, { session }, "Workout session updated");
 });
 
+// ==========================================
+// 7. PROGRESSIVE OVERLOAD RULES & WEIGHT INTENTIONS
+// ==========================================
+
+// @desc Get per-exercise progression rule for current user
+// @route GET /api/workouts/progression-rule/:identifier
+const getExerciseProgressionRule = asyncHandler(async (req, res) => {
+  const { identifier } = req.params;
+  const { exerciseDoc } = await resolveExerciseAndAliases(identifier);
+  const canonicalName = exerciseDoc?.name || decodeURIComponent(identifier).trim();
+  const exKey = normalizeExerciseKey(canonicalName, exerciseDoc?._id);
+
+  const customRule = await ExerciseProgressionRule.findOne({
+    userId: req.user._id,
+    exerciseKey: exKey,
+  }).lean();
+
+  const rule = customRule || DEFAULT_PROGRESSION_RULE;
+
+  return sendSuccess(res, {
+    exerciseKey: exKey,
+    exerciseName: canonicalName,
+    isCustom: Boolean(customRule),
+    rule: {
+      minReps: rule.minReps,
+      maxReps: rule.maxReps,
+      incrementKg: rule.incrementKg,
+      targetRirMin: rule.targetRirMin,
+    },
+  });
+});
+
+// @desc Create or update user's progression rule for an exercise
+// @route PUT /api/workouts/progression-rule/:identifier
+const upsertExerciseProgressionRule = asyncHandler(async (req, res) => {
+  const { identifier } = req.params;
+  const { exerciseDoc } = await resolveExerciseAndAliases(identifier);
+  const canonicalName =
+    (req.body?.exerciseName || "").trim() ||
+    exerciseDoc?.name ||
+    decodeURIComponent(identifier).trim();
+  const exKey = normalizeExerciseKey(canonicalName, exerciseDoc?._id);
+
+  const minReps = Number(req.body?.minReps ?? DEFAULT_PROGRESSION_RULE.minReps);
+  const maxReps = Number(req.body?.maxReps ?? DEFAULT_PROGRESSION_RULE.maxReps);
+  const incrementKg = Number(req.body?.incrementKg ?? DEFAULT_PROGRESSION_RULE.incrementKg);
+  const targetRirMin = Number(req.body?.targetRirMin ?? DEFAULT_PROGRESSION_RULE.targetRirMin);
+
+  if (!Number.isInteger(minReps) || minReps < 1 || minReps > 50) {
+    return sendError(res, "Minimum target reps must be between 1 and 50.", 400);
+  }
+  if (!Number.isInteger(maxReps) || maxReps < minReps || maxReps > 100) {
+    return sendError(res, "Maximum target reps must be >= min reps and <= 100.", 400);
+  }
+  if (!Number.isFinite(incrementKg) || incrementKg < 0.25 || incrementKg > 50) {
+    return sendError(res, "Weight increment must be between 0.25 kg and 50 kg.", 400);
+  }
+  if (!Number.isInteger(targetRirMin) || targetRirMin < 0 || targetRirMin > 5) {
+    return sendError(res, "Target minimum RIR must be between 0 and 5.", 400);
+  }
+
+  const rule = await ExerciseProgressionRule.findOneAndUpdate(
+    { userId: req.user._id, exerciseKey: exKey },
+    {
+      $set: {
+        userId: req.user._id,
+        exerciseId: exerciseDoc?._id || null,
+        exerciseKey: exKey,
+        exerciseName: canonicalName,
+        minReps,
+        maxReps,
+        incrementKg,
+        targetRirMin,
+      },
+    },
+    { upsert: true, new: true }
+  ).lean();
+
+  return sendSuccess(res, {
+    exerciseKey: exKey,
+    exerciseName: canonicalName,
+    isCustom: true,
+    rule: {
+      minReps: rule.minReps,
+      maxReps: rule.maxReps,
+      incrementKg: rule.incrementKg,
+      targetRirMin: rule.targetRirMin,
+    },
+  });
+});
+
+// @desc Get user's next-workout weight progression intentions
+// @route GET /api/workouts/intentions
+const getProgressionIntentions = asyncHandler(async (req, res) => {
+  const { status = "pending" } = req.query;
+  const filter = { userId: req.user._id };
+  if (status !== "all") {
+    filter.status = status;
+  }
+
+  const intentions = await ProgressionIntention.find(filter)
+    .sort({ createdAt: -1 })
+    .limit(50)
+    .lean();
+
+  return sendSuccess(res, { intentions });
+});
+
+// @desc Resolve (complete or dismiss) a pending next-workout weight intention
+// @route POST /api/workouts/intentions/:id/resolve
+const resolveProgressionIntention = asyncHandler(async (req, res) => {
+  if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+    return sendError(res, "Invalid intention ID format", 400);
+  }
+
+  const { action, appliedWeight, resolvedSessionId } = req.body || {};
+  const nextStatus =
+    action === "dismiss" || action === "dismissed" || action === "skip"
+      ? "dismissed"
+      : "completed";
+
+  const intention = await ProgressionIntention.findOne({
+    _id: req.params.id,
+    userId: req.user._id,
+  });
+
+  if (!intention) {
+    return sendError(res, "Progression intention not found or unauthorized", 404);
+  }
+
+  if (intention.status !== "pending") {
+    return sendSuccess(res, { intention }, "Intention already resolved");
+  }
+
+  intention.status = nextStatus;
+  intention.resolvedAt = new Date();
+  if (
+    appliedWeight !== undefined &&
+    appliedWeight !== null &&
+    Number.isFinite(Number(appliedWeight)) &&
+    Number(appliedWeight) >= 0
+  ) {
+    intention.appliedWeight = Number(appliedWeight);
+  }
+  if (resolvedSessionId && mongoose.Types.ObjectId.isValid(resolvedSessionId)) {
+    intention.resolvedSessionId = resolvedSessionId;
+  }
+
+  await intention.save();
+  return sendSuccess(res, { intention }, `Weight progression intention ${nextStatus}`);
+});
+
 module.exports = {
   // Exercises
   getExercises,
@@ -3456,6 +3591,11 @@ module.exports = {
   createCustomExercise,
   getExercisePreviousPerformance,
   getExerciseHistory,
+  // Progression Rules & Intentions
+  getExerciseProgressionRule,
+  upsertExerciseProgressionRule,
+  getProgressionIntentions,
+  resolveProgressionIntention,
   // Templates & Plans
   getTemplates,
   applyTemplate,
