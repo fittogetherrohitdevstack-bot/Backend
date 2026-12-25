@@ -21,6 +21,7 @@ const {
   generatePersonalizedHairRoutine,
   askHairAssistant,
 } = require("../services/aiHairService");
+const { createImportedRoutinesBatch } = require("../Utils/careJsonImport");
 
 const ALLOWED_ROUTINE_TYPES = new Set(["am", "pm", "wash_day", "weekly", "custom"]);
 const ALLOWED_CATEGORIES = new Set([
@@ -1034,6 +1035,31 @@ const applyAiGeneratedRoutines = asyncHandler(async (req, res) => {
   );
 });
 
+const importRoutinesJson = asyncHandler(async (req, res) => {
+  const result = await createImportedRoutinesBatch({
+    userId: req.user._id,
+    timezone: req.user.timezone || "Asia/Kolkata",
+    body: req.body,
+    RoutineModel: HairRoutine,
+    allowedRoutineTypes: ALLOWED_ROUTINE_TYPES,
+    sanitizeStepsInput,
+    ensureTodayLog: ensureTodayHairLog,
+    getLocalDateString,
+    defaultTimes: { am: "08:00", pm: "21:30", wash_day: "19:00", weekly: "19:30", custom: "08:00" },
+  });
+
+  if (!result.ok) {
+    return sendError(res, result.error, result.status || 400);
+  }
+
+  return sendSuccess(
+    res,
+    { routines: result.routines },
+    `Imported ${result.routines.length} hair care routine${result.routines.length === 1 ? "" : "s"} from JSON!`,
+    201
+  );
+});
+
 const askAiHairAssistant = asyncHandler(async (req, res) => {
   const question = String(req.body?.question || "").trim();
   if (!question) {
@@ -1071,5 +1097,6 @@ module.exports = {
   getHairAnalytics,
   generateAiRoutine,
   applyAiGeneratedRoutines,
+  importRoutinesJson,
   askAiHairAssistant,
 };

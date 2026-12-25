@@ -21,6 +21,7 @@ const {
   generatePersonalizedSkinRoutine,
   askSkinAssistant,
 } = require("../services/aiSkinService");
+const { createImportedRoutinesBatch } = require("../Utils/careJsonImport");
 
 const ALLOWED_ROUTINE_TYPES = new Set(["am", "pm", "weekly", "custom"]);
 const ALLOWED_CATEGORIES = new Set([
@@ -1054,6 +1055,32 @@ const applyAiGeneratedRoutines = asyncHandler(async (req, res) => {
   );
 });
 
+// @route POST /api/skin/routines/import-json
+const importRoutinesJson = asyncHandler(async (req, res) => {
+  const result = await createImportedRoutinesBatch({
+    userId: req.user._id,
+    timezone: req.user.timezone || "Asia/Kolkata",
+    body: req.body,
+    RoutineModel: SkinRoutine,
+    allowedRoutineTypes: ALLOWED_ROUTINE_TYPES,
+    sanitizeStepsInput,
+    ensureTodayLog: ensureTodaySkinLog,
+    getLocalDateString,
+    defaultTimes: { am: "07:30", pm: "21:30", weekly: "20:00", custom: "08:00" },
+  });
+
+  if (!result.ok) {
+    return sendError(res, result.error, result.status || 400);
+  }
+
+  return sendSuccess(
+    res,
+    { routines: result.routines },
+    `Imported ${result.routines.length} skincare routine${result.routines.length === 1 ? "" : "s"} from JSON!`,
+    201
+  );
+});
+
 // @route POST /api/skin/ai/assistant
 const askAiSkinAssistant = asyncHandler(async (req, res) => {
   const question = String(req.body?.question || "").trim();
@@ -1092,5 +1119,6 @@ module.exports = {
   getSkinAnalytics,
   generateAiRoutine,
   applyAiGeneratedRoutines,
+  importRoutinesJson,
   askAiSkinAssistant,
 };

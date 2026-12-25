@@ -12,6 +12,7 @@ router.put("/profile", skinController.upsertSkinProfile);
 // Skin Routines & Step Management
 router.get("/routines", skinController.getRoutines);
 router.post("/routines", skinController.createRoutine);
+router.post("/routines/import-json", skinController.importRoutinesJson);
 router.put("/routines/:id", skinController.updateRoutine);
 router.patch("/routines/:id/toggle-active", skinController.toggleRoutineActive);
 router.put("/routines/:id/reorder-steps", skinController.reorderRoutineSteps);

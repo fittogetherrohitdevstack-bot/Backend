@@ -12,6 +12,7 @@ router.put("/profile", hairController.upsertHairProfile);
 // Hair Routines & Step Management
 router.get("/routines", hairController.getRoutines);
 router.post("/routines", hairController.createRoutine);
+router.post("/routines/import-json", hairController.importRoutinesJson);
 router.put("/routines/:id", hairController.updateRoutine);
 router.patch("/routines/:id/toggle-active", hairController.toggleRoutineActive);
 router.put("/routines/:id/reorder-steps", hairController.reorderRoutineSteps);

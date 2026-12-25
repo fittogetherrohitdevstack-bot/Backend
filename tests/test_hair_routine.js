@@ -207,4 +207,54 @@ test("Integration: Hair CRUD, duplicate step guard, Tick All routine-status, his
   assert.strictEqual(assistRes.status, 200);
   assert.ok(assistRes.body.data.answer.length > 15);
   assert.ok(assistRes.body.data.disclaimer);
+
+  // Clean up test skin docs created below in same after hook if needed
+  const SkinRoutine = require("../Modals/SkinRoutine");
+  const SkinDailyLog = require("../Modals/SkinDailyLog");
+
+  // JSON Routine Import for Hair (including weekday name normalization)
+  const hairJsonRes = await request(app)
+    .post("/api/hair/routines/import-json")
+    .set("Authorization", `Bearer ${tokenA}`)
+    .send({
+      routines: [
+        {
+          name: "JSON Scalp & Wash Plan",
+          routineType: "wash_day",
+          timeOfDay: "19:30",
+          steps: [
+            { name: "Rosemary Pre-Oil", category: "oil_massage", frequency: "custom", weekdays: ["Wed", "Sun"] },
+            "Gentle Shampoo Step",
+          ],
+        },
+      ],
+    });
+  assert.strictEqual(hairJsonRes.status, 201);
+  assert.strictEqual(hairJsonRes.body.data.routines.length, 1);
+  assert.deepStrictEqual(hairJsonRes.body.data.routines[0].steps[0].weekdays, [3, 0]);
+  assert.strictEqual(hairJsonRes.body.data.routines[0].source, "template");
+
+  // JSON Routine Import for Skin (via fenced jsonText string)
+  const skinJsonRes = await request(app)
+    .post("/api/skin/routines/import-json")
+    .set("Authorization", `Bearer ${tokenA}`)
+    .send({
+      jsonText: '```json\n{"name":"JSON Barrier Glow","routineType":"pm","steps":[{"name":"Ceramide Wash","category":"cleanser"}]}\n```',
+    });
+  assert.strictEqual(skinJsonRes.status, 201);
+  assert.strictEqual(skinJsonRes.body.data.routines[0].name, "JSON Barrier Glow");
+
+  // Reject duplicate steps inside imported JSON
+  const badJsonRes = await request(app)
+    .post("/api/skin/routines/import-json")
+    .set("Authorization", `Bearer ${tokenA}`)
+    .send({
+      routines: [{ name: "Bad Dupes", steps: ["Cleanser", "cleanser"] }],
+    });
+  assert.strictEqual(badJsonRes.status, 400);
+
+  await Promise.all([
+    SkinRoutine.deleteMany({ userId: { $in: createdUserIds } }),
+    SkinDailyLog.deleteMany({ userId: { $in: createdUserIds } }),
+  ]);
 });
