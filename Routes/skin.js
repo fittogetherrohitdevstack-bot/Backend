@@ -20,6 +20,7 @@ router.delete("/routines/:id", skinController.deleteRoutine);
 // Daily Skin Routine Tracker & Notes
 router.get("/day", skinController.getDailySkinLog);
 router.post("/day/step-status", skinController.updateDailyStepStatus);
+router.post("/day/routine-status", skinController.updateDailyRoutineGroupStatus);
 router.put("/day/notes", skinController.updateDailyNotes);
 
 // Historical Calendar & Analytics

@@ -596,6 +596,81 @@ const updateDailyStepStatus = asyncHandler(async (req, res) => {
   );
 });
 
+// @route POST /api/skin/day/routine-status
+const updateDailyRoutineGroupStatus = asyncHandler(async (req, res) => {
+  const timezone = req.user.timezone || "Asia/Kolkata";
+  const todayStr = getLocalDateString(new Date(), timezone);
+  const { date, routineType, routineId, status, skipReason } = req.body || {};
+
+  const targetDate = date ? String(date).trim() : todayStr;
+  if (!isValidDateString(targetDate)) {
+    return sendError(res, "Invalid date format.", 400);
+  }
+  if (targetDate > todayStr) {
+    return sendError(res, "Cannot modify future dates.", 400);
+  }
+  if (!["completed", "pending", "skipped"].includes(status)) {
+    return sendError(res, "status must be completed, pending, or skipped.", 400);
+  }
+
+  if (targetDate === todayStr) {
+    await ensureTodaySkinLog(req.user._id, todayStr, timezone);
+  }
+
+  const logDoc = await SkinDailyLog.findOne({ userId: req.user._id, date: targetDate });
+  if (!logDoc) {
+    return sendError(res, "Daily log not found for that date.", 404);
+  }
+
+  const now = new Date();
+  let matched = 0;
+  for (const st of logDoc.steps) {
+    const typeMatch = routineType ? (st.routineType || "custom") === routineType : true;
+    const idMatch = routineId ? String(st.routineId) === String(routineId) : true;
+    if (typeMatch && idMatch) {
+      matched++;
+      st.status = status;
+      if (status === "completed") {
+        st.completedAt = now;
+        st.skippedAt = null;
+        st.skipReason = "";
+      } else if (status === "skipped") {
+        st.completedAt = null;
+        st.skippedAt = now;
+        st.skipReason = String(skipReason || "").trim().slice(0, 250);
+      } else {
+        st.completedAt = null;
+        st.skippedAt = null;
+        st.skipReason = "";
+      }
+    }
+  }
+
+  if (matched === 0) {
+    return sendError(res, "No matching routine steps found for that section.", 404);
+  }
+
+  const summary = computeSkinLogSummary(logDoc.steps, {
+    isPastDate: targetDate < todayStr,
+  });
+  logDoc.summary = summary;
+  await logDoc.save();
+
+  return sendSuccess(
+    res,
+    {
+      log: logDoc,
+      summary,
+      calendarStatus: resolveCalendarDayStatus(summary),
+    },
+    status === "completed"
+      ? "Routine steps marked done!"
+      : status === "skipped"
+      ? "Routine marked skipped"
+      : "Routine reset to pending"
+  );
+});
+
 // @route PUT /api/skin/day/notes
 const updateDailyNotes = asyncHandler(async (req, res) => {
   const timezone = req.user.timezone || "Asia/Kolkata";
@@ -1011,6 +1086,7 @@ module.exports = {
   deleteRoutine,
   getDailySkinLog,
   updateDailyStepStatus,
+  updateDailyRoutineGroupStatus,
   updateDailyNotes,
   getCalendarMonthHistory,
   getSkinAnalytics,
