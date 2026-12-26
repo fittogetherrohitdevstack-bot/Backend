@@ -241,6 +241,61 @@ const deletePrivateProgressPhoto = async (publicId) => {
   }
 };
 
+/**
+ * Uploads a clothing item photo to Cloudinary under a user-scoped wardrobe folder.
+ * Strictly rejects with 503 if Cloudinary isn't configured (never stores base64 in MongoDB).
+ */
+const uploadWardrobePhoto = (buffer, { userId }) => {
+  if (!ensureCloudinaryConfigured()) {
+    const err = new Error("Photo storage isn't configured on the server.");
+    err.statusCode = 503;
+    throw err;
+  }
+
+  return new Promise((resolve, reject) => {
+    const uploadStream = cloudinary.uploader.upload_stream(
+      {
+        folder: `fittogether/users/${userId}/wardrobe`,
+        resource_type: "image",
+        type: "upload",
+        unique_filename: true,
+        overwrite: false,
+        transformation: [
+          { width: 1000, height: 1200, crop: "limit", quality: "auto", fetch_format: "auto" },
+        ],
+        tags: ["wardrobe_item", `user_${userId}`],
+      },
+      (error, result) => {
+        if (error) return reject(error);
+        return resolve({
+          url: result.secure_url,
+          publicId: result.public_id,
+        });
+      }
+    );
+
+    uploadStream.end(buffer);
+  });
+};
+
+/**
+ * Best-effort Cloudinary removal for deleted/replaced wardrobe photos.
+ */
+const deleteWardrobePhoto = async (publicId) => {
+  if (!publicId || String(publicId).startsWith("local_") || !ensureCloudinaryConfigured()) {
+    return { deleted: false };
+  }
+  try {
+    const res = await cloudinary.uploader.destroy(publicId, {
+      resource_type: "image",
+      invalidate: true,
+    });
+    return { deleted: res?.result === "ok" };
+  } catch (_) {
+    return { deleted: false };
+  }
+};
+
 module.exports = {
   ALLOWED_IMAGE_MIME_TYPES,
   MAX_PHOTO_BYTES,
@@ -252,4 +307,6 @@ module.exports = {
   uploadSquadMomentPhoto,
   deleteSquadMomentPhoto,
   deletePrivateProgressPhoto,
+  uploadWardrobePhoto,
+  deleteWardrobePhoto,
 };

@@ -26,6 +26,7 @@ router.use("/squads", require("./chat"));
 router.use("/sleep", require("./sleep"));
 router.use("/skin", require("./skin"));
 router.use("/hair", require("./hair"));
+router.use("/wardrobe", require("./wardrobe"));
 router.use("/voice", require("./voice"));
 
 module.exports = router;
